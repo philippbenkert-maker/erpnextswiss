@@ -55,16 +55,20 @@ def get_primary_address(target_name, target_type="Customer"):
     if target_type not in ("Customer", "Supplier", "Company"):
         frappe.throw(_("Unsupported address owner."))
     frappe.get_doc(target_type, target_name).check_permission("read")
-    rows = frappe.db.sql("""SELECT a.address_line1, a.address_line2,
+    rows = frappe.db.sql("""SELECT a.name, a.address_line1, a.address_line2,
             a.pincode, a.city, a.county, a.country,
             UPPER(c.code) AS country_code, a.is_primary_address
         FROM `tabDynamic Link` l
         INNER JOIN `tabAddress` a ON l.parent = a.name
         LEFT JOIN `tabCountry` c ON a.country = c.name
         WHERE l.link_doctype = %s AND l.link_name = %s AND l.parenttype = 'Address'
-        ORDER BY a.is_primary_address DESC, a.name ASC LIMIT 1""",
+        ORDER BY a.is_primary_address DESC, a.name ASC""",
         (target_type, target_name), as_dict=True)
-    return rows[0] if rows else None
+    for row in rows:
+        if frappe.has_permission("Address", ptype="read", doc=row["name"]):
+            del row["name"]
+            return row
+    return None
 
 """
     This function will compute a SCOR structured creditor reference from a regular reference of max. 21 alphanumeric characters

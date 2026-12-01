@@ -111,19 +111,20 @@ def reject_pending_work():
 
 def uncertain_commit():
     _guard()
-    stage = handover.stage_bank_archive
-    def fail_callback():
-        raise RuntimeError('Synthetic error after the real SQL commit')
-    def stage_with_failing_callback(*args, **kwargs):
-        result = stage(*args, **kwargs)
-        frappe.db.after_commit.add(fail_callback)
-        return result
-    with patch.object(handover, 'stage_bank_archive', side_effect=stage_with_failing_callback):
+    commit = frappe.db.commit
+
+    def commit_without_reply():
+        commit()
+        # Frappe 16.62 logs callback exceptions after SQL commits. Simulate
+        # uncertainty at the commit call boundary instead of in a callback.
+        raise ConnectionError('Synthetic loss of the commit reply')
+
+    with patch.object(frappe.db, 'commit', side_effect=commit_without_reply):
         try:
             handover.receive_bank_archive(_payload(), PROFILE, connection=CONNECTION,
                                            accounts=[ACCOUNT], source_reference='uncertain-reply')
-        except RuntimeError as exc:
-            assert str(exc) == 'Synthetic error after the real SQL commit'
+        except ConnectionError as exc:
+            assert str(exc) == 'Synthetic loss of the commit reply'
         else:
             raise AssertionError('Uncertain commit must not be acknowledged as success')
     assert not frappe.db.transaction_writes

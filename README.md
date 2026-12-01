@@ -2,7 +2,7 @@
 
 ERPNext application for Switzerland-specific use cases, maintained here as a Frappe/ERPNext 16 compatible fork.
 
-This branch is based on upstream `libracore/erpnextswiss` (`v2025` / `master`) and contains the v16 adjustments used by KT Waermesysteme AG. The original upstream project does not currently provide a dedicated `v16` branch.
+This branch contains the Frappe and ERPNext v16 adjustments used by KT Waermesysteme AG. The corresponding upstream branch is [`libracore/erpnextswiss:v16`](https://github.com/libracore/erpnextswiss/tree/v16).
 
 ERPNext ([https://www.erpnext.org](https://www.erpnext.org)) is a global, leading, cloud based
 open source enterprise resource planning software. ERPNext is a trademark by Frappé Technologies.
@@ -46,7 +46,7 @@ Run updates with
 
     $ bench update
 
-For this fork, keep the app on branch `v16`. Upstream changes from `libracore/erpnextswiss` should be reviewed and merged selectively because the upstream repository has no v16 branch.
+For this fork, keep the app on branch `v16`. Review changes from upstream `v16` against the KT banking, payments and VAT workflows before adopting them.
 
 In case you update from the sources and observe an error, make sure to update dependencies with
 
@@ -113,4 +113,4 @@ Refer to [https://github.com/libracore/erpnextswiss/wiki/Release-Notes](https://
 ## Data protection
 Please note that the provided sample QR code invoice uses a libracore server to process QR codes according to ISO 20022. The server is located in Switzerland, the invoice details will be transmitted to the server for processing.
 
-Please use a personal QR-code generation server to prevent data being sent to libracore. The source code is available from [https://github.com/lasalesi/phpqrcode](PhpQrCode)
+Please use a personal QR-code generation server to prevent data being sent to libracore. The [PhpQrCode source code](https://github.com/lasalesi/phpqrcode) is available on GitHub.

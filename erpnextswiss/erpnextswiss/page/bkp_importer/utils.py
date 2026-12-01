@@ -34,16 +34,17 @@ def calc_structur_organisation_totals(dt, dn):
     return 'Calc HLK Totals {0}'.format(dn)
 
 def _calc_structur_organisation_totals(dt, dn):
+    _get_hlk_document_for_write(dt, dn)
     parent_list = []
-    last_elements = frappe.db.sql("""
+    last_elements = frappe.db.sql(f"""
         SELECT
             `hlk_element`,
             SUM(`amount`) AS `element_total`
          FROM `tab{dt} Item`
          WHERE
-            `parent` = '{dn}'
+            `parent` = %(dn)s
         GROUP BY `hlk_element`;
-    """.format(dt=dt, dn=dn), as_dict=True)
+    """, {"dn": dn}, as_dict=True)
     
     last_element_names = []
     for last_element in last_elements:
@@ -83,9 +84,9 @@ def calc_and_create_new_parent_list(parent_list, dt, dn):
                 IFNULL(SUM(`total`), 0) AS `element_total`
              FROM `tabHLK Structur Organisation`
              WHERE
-                `parent` = '{dn}'
-                AND `parent_element` = '{parent}';
-        """.format(dn=dn, parent=parent), as_list=True)[0][0]
+                `parent` = %(dn)s
+                AND `parent_element` = %(parent)s;
+        """, {"dn": dn, "parent": parent}, as_list=True)[0][0]
         
         document = frappe.get_doc(dt, dn)
         for structur_element in document.hlk_structur_organisation:

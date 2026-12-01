@@ -6,6 +6,8 @@
 import frappe
 from frappe.model.document import Document
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 try:
     import fintech
     fintech.register()
@@ -101,31 +103,32 @@ class ebicsConnection(Document):
                 
         return
         
+    def _activation_stage(self):
+        if not all((self.host_id, self.url, self.partner_id, self.user_id, self.key_password)):
+            return 0
+        if not os.path.exists(self.get_keys_file_name()):
+            return 1
+        for stage, flag in enumerate(
+            ("ini_sent", "hia_sent", "ini_letter_created", "hpb_downloaded", "activated"), start=2
+        ):
+            if not self.get(flag):
+                return stage
+        return 7
+
+    def _saved_activation_connection(self, expected_stage=None):
+        write = expected_stage is not None
+        connection = frappe.get_doc("ebics Connection", self.name, for_update=write)
+        connection.check_permission("write" if write else "read")
+        if write and connection._activation_stage() != expected_stage:
+            frappe.throw(_("The EBICS activation stage has changed. Reload the connection and try again."))
+        return connection
+
+    @frappe.whitelist()
     def get_activation_wizard(self):
-        # determine configuration stage
-        if (not self.host_id) or (not self.url) or (not self.partner_id) or (not self.user_id) or (not self.key_password):
-            stage = 0
-        elif (not os.path.exists(self.get_keys_file_name())):
-            stage = 1
-        elif (not self.ini_sent):
-            stage = 2
-        elif (not self.hia_sent):
-            stage = 3
-        elif (not self.ini_letter_created):
-            stage = 4
-        elif (not self.hpb_downloaded):
-            stage = 5
-        elif (not self.activated):
-            stage = 6
-        else:
-            stage = 7
-            
+        stage = self._saved_activation_connection()._activation_stage()
         content = frappe.render_template(
             "erpnextswiss/erpnextswiss/doctype/ebics_connection/ebics_connection_wizard.html", 
-            {
-                'doc': self.as_dict(),
-                'stage': stage
-            }
+            {"stage": stage},
         )
         return {'html': content, 'stage': stage}
         
@@ -149,7 +152,9 @@ class ebicsConnection(Document):
         client = EbicsClient(bank, user, version=self.ebics_version)
         return client
         
+    @frappe.whitelist(methods=["POST"])
     def create_keys(self):
+        self = self._saved_activation_connection(1)
         try:
             passphrase = get_decrypted_password("ebics Connection", self.name, "key_password", False)
             keyring = EbicsKeyRing(keys=self.get_keys_file_name(), passphrase=passphrase)
@@ -196,7 +201,9 @@ class ebicsConnection(Document):
             frappe.throw( "{0}".format(err), _("Error") )
         return
         
+    @frappe.whitelist(methods=["POST"])
     def send_signature(self):
+        self = self._saved_activation_connection(2)
         try:
             client = self.get_client()
             client.INI()
@@ -207,7 +214,9 @@ class ebicsConnection(Document):
             frappe.throw( "{0}".format(err), _("Error") )
         return
     
+    @frappe.whitelist(methods=["POST"])
     def send_keys(self):
+        self = self._saved_activation_connection(3)
         try:
             client = self.get_client()
             client.HIA()
@@ -218,22 +227,18 @@ class ebicsConnection(Document):
             frappe.throw( "{0}".format(err), _("Error") )
         return
     
+    @frappe.whitelist(methods=["POST"])
     def create_ini_letter(self):
+        self = self._saved_activation_connection(4)
         try:
-            # create ini letter
-            file_name = "/tmp/ini_letter.pdf"
             passphrase = get_decrypted_password("ebics Connection", self.name, "key_password", False)
             keyring = EbicsKeyRing(keys=self.get_keys_file_name(), passphrase=passphrase)
             user = EbicsUser(keyring=keyring, partnerid=self.partner_id, userid=self.user_id)
-            user.create_ini_letter(bankname=self.title, path=file_name)
-            # load ini pdf
-            f = open(file_name, "rb")
-            pdf_content = f.read()
-            f.close()
-            # attach to ebics
+            with TemporaryDirectory(prefix="erpnextswiss-ebics-") as directory:
+                path = Path(directory) / "ini_letter.pdf"
+                user.create_ini_letter(bankname=self.title, path=str(path))
+                pdf_content = path.read_bytes()
             save_file("ini_letter.pdf", pdf_content, self.doctype, self.name, is_private=1)
-            # remove tmp file
-            os.remove(file_name)
             # mark created
             self.ini_letter_created = 1
             self.save()
@@ -242,7 +247,9 @@ class ebicsConnection(Document):
             frappe.throw( "{0}".format(err), _("Error") )
         return
         
+    @frappe.whitelist(methods=["POST"])
     def download_public_keys(self):
+        self = self._saved_activation_connection(5)
         try:
             client = self.get_client()
             client.HPB()
@@ -253,7 +260,9 @@ class ebicsConnection(Document):
             frappe.throw( "{0}".format(err), _("Error") )
         return
         
+    @frappe.whitelist(methods=["POST"])
     def activate_account(self):
+        self = self._saved_activation_connection(6)
         try:
             passphrase = get_decrypted_password("ebics Connection", self.name, "key_password", False)
             keyring = EbicsKeyRing(keys=self.get_keys_file_name(), passphrase=passphrase)
