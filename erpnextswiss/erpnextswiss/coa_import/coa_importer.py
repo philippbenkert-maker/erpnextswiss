@@ -116,7 +116,14 @@ def remove_old_company_account_defaults(company):
     frappe.db.commit()
 
 def delete_old_accounts(company):
-    accounts_to_delete = frappe.db.sql("""SELECT `name` FROM `tabAccount` WHERE `company` = '{company}'""".format(company=company), as_dict=True)
+    accounts_to_delete = frappe.db.sql(
+        "SELECT `name` FROM `tabAccount` WHERE `company` = %s",
+        (company,),
+        as_dict=True,
+    )
     for account_to_delete in accounts_to_delete:
-        delete = frappe.db.sql("""DELETE FROM `tabAccount` WHERE `name` = '{account_to_delete}'""".format(account_to_delete=account_to_delete.name), as_list=True)
+        frappe.db.sql(
+            "DELETE FROM `tabAccount` WHERE `name` = %s AND `company` = %s",
+            (account_to_delete.name, company),
+        )
     frappe.db.commit()

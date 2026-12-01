@@ -154,9 +154,9 @@ def get_voucher_value(voucher_code, customer):
                     (IFNULL(SUM(`qty` * `base_rate`), 0)) AS `value`
                 FROM `tabSales Invoice Item`
                 WHERE
-                    `item_code` = '{voucher}'
-                    AND `parent` IN (SELECT `name` FROM `tabSales Invoice` WHERE `docstatus` = 1 AND `customer` = '{customer}');""".format(voucher=voucher_code, customer=customer)
-    value = frappe.db.sql(sql_query, as_dict=True)
+                    `item_code` = %s
+                    AND `parent` IN (SELECT `name` FROM `tabSales Invoice` WHERE `docstatus` = 1 AND `customer` = %s);"""
+    value = frappe.db.sql(sql_query, (voucher_code, customer), as_dict=True)
     if value:
         return { 'value': value[0].value }
     else:

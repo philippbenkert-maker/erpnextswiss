@@ -24,7 +24,7 @@ def execute(filters=None):
     return columns, data
 
 def get_employee_name(user):
-    employee = frappe.db.sql("""SELECT `name` FROM `tabEmployee` WHERE `user_id` = '{user}'""".format(user=user), as_dict=True)
+    employee = frappe.db.sql("""SELECT `name` FROM `tabEmployee` WHERE `user_id` = %(user)s""", {"user": user}, as_dict=True)
     try:
         employee = employee[0].name
     except:
@@ -77,9 +77,9 @@ def get_data_of_all_employees(filters):
         SELECT `name`, `employee_name` 
         FROM `tabEmployee` 
         WHERE 
-            `company` = "{company}"
-            AND (`relieving_date` IS NULL OR `relieving_date` >= "{start_date}")
-        ;""".format(company=filters.company, start_date=getdate(filters.from_date)), as_dict=True)
+            `company` = %(company)s
+            AND (`relieving_date` IS NULL OR `relieving_date` >= %(start_date)s)
+        ;""", {"company": filters.company, "start_date": getdate(filters.from_date)}, as_dict=True)
     data = []
     
     for _employee in employees:
@@ -163,7 +163,7 @@ def get_target_time(filters, employee):
     return target_time
     
 def get_degrees(employee):
-    degrees = frappe.db.sql("""SELECT `degree`, `date` FROM `tabEmployment Degree` WHERE `parent` = '{employee}' ORDER BY `date` ASC""".format(employee=employee), as_dict=True)
+    degrees = frappe.db.sql("""SELECT `degree`, `date` FROM `tabEmployment Degree` WHERE `parent` = %(employee)s ORDER BY `date` ASC""", {"employee": employee}, as_dict=True)
     return degrees
     
 def get_off_days(from_date, to_date, company, employee=None):
@@ -174,10 +174,10 @@ def get_off_days(from_date, to_date, company, employee=None):
     if employee and frappe.get_doc("Worktime Settings", "Worktime Settings").vacation_hours_based_on == 'Leave Application':
         check_leave_application = True
     
-    holiday_lists = frappe.db.sql("""SELECT `year`, `public_holiday_list` FROM `tabPublic Holiday List` WHERE `year` = '{year}' AND `company` = '{company}' LIMIT 1""".format(year=year, company=company), as_dict=True)
+    holiday_lists = frappe.db.sql("""SELECT `year`, `public_holiday_list` FROM `tabPublic Holiday List` WHERE `year` = %(year)s AND `company` = %(company)s LIMIT 1""", {"year": year, "company": company}, as_dict=True)
     if len(holiday_lists) > 0:
         holiday_list = holiday_lists[0].public_holiday_list
-        _holiday_list_entries = frappe.db.sql("""SELECT `holiday_date` FROM `tabHoliday` WHERE `parent` = '{holiday_list}'""".format(holiday_list=holiday_list), as_list=True)
+        _holiday_list_entries = frappe.db.sql("""SELECT `holiday_date` FROM `tabHoliday` WHERE `parent` = %(holiday_list)s""", {"holiday_list": holiday_list}, as_list=True)
         holiday_list_entries = []
         for entry in _holiday_list_entries:
             holiday_list_entries.append(entry[0])
@@ -198,16 +198,16 @@ def get_off_days(from_date, to_date, company, employee=None):
                 `half_day`,
                 `half_day_date`
             FROM `tabLeave Application`
-            WHERE `employee` = '{employee}'
+            WHERE `employee` = %(employee)s
             AND `status` = 'Approved'
-            AND `company` = '{company}'
+            AND `company` = %(company)s
             AND `docstatus` = 1
             AND `leave_type` NOT IN (
                 SELECT `name`
                 FROM `tabLeave Type`
                 WHERE `is_lwp` = 1
             )
-        """.format(employee=employee, company=company), as_dict=True)
+        """, {"employee": employee, "company": company}, as_dict=True)
         full_day_off = []
         half_day_of = []
 
@@ -249,10 +249,10 @@ def get_actual_time(filters, employee, ignore_carryover=False):
     to_date = filters.to_date
     try:
         actual_time = frappe.db.sql("""SELECT SUM(`hours`) FROM `tabTimesheet Detail`
-                                        WHERE DATE(`from_time`) >= '{from_date}' AND DATE(`from_time`) <= '{to_date}'
+                                        WHERE DATE(`from_time`) >= %(from_date)s AND DATE(`from_time`) <= %(to_date)s
                                         AND `docstatus` = 1 AND `parent` IN (
-                                            SELECT `name` FROM `tabTimesheet` WHERE `employee` = '{employee}'
-                                        )""".format(from_date=from_date, to_date=to_date, employee=employee), as_list=True)[0][0]
+                                            SELECT `name` FROM `tabTimesheet` WHERE `employee` = %(employee)s
+                                        )""", {"from_date": from_date, "to_date": to_date, "employee": employee}, as_list=True)[0][0]
         if not actual_time:
             actual_time = 0
     except:
@@ -273,7 +273,7 @@ def get_actual_time(filters, employee, ignore_carryover=False):
     return actual_time
 
 def add_activity_type_determination(filters, columns):
-    additions = frappe.db.sql("""SELECT `company`, `activity_type`, `column_label` FROM `tabActivity Type Determination` WHERE `company` = '{company}' ORDER BY `idx` ASC""".format(company=filters.company), as_dict=True)
+    additions = frappe.db.sql("""SELECT `company`, `activity_type`, `column_label` FROM `tabActivity Type Determination` WHERE `company` = %(company)s ORDER BY `idx` ASC""", {"company": filters.company}, as_dict=True)
     loop = 1
     for addition in additions:
         new_column = {"label": _(addition.column_label), "fieldname": "annex_" + str(loop), "fieldtype": "Float", "width": 50}
@@ -285,14 +285,14 @@ def get_activity_type_determinations(filters, employee):
     from_date = filters.from_date
     to_date = filters.to_date
     times = []
-    additions = frappe.db.sql("""SELECT `company`, `activity_type`, `column_label` FROM `tabActivity Type Determination` WHERE `company` = '{company}' ORDER BY `idx` ASC""".format(company=filters.company), as_dict=True)
+    additions = frappe.db.sql("""SELECT `company`, `activity_type`, `column_label` FROM `tabActivity Type Determination` WHERE `company` = %(company)s ORDER BY `idx` ASC""", {"company": filters.company}, as_dict=True)
     for addition in additions:
         try:
             actual_time = frappe.db.sql("""SELECT SUM(`hours`) FROM `tabTimesheet Detail`
-                                            WHERE DATE(`from_time`) >= '{from_date}' AND DATE(`from_time`) <= '{to_date}'
-                                            AND `docstatus` = 1 AND `activity_type` = '{activity_type}' AND `parent` IN (
-                                                SELECT `name` FROM `tabTimesheet` WHERE `employee` = '{employee}'
-                                            )""".format(from_date=from_date, to_date=to_date, employee=employee, activity_type=addition.activity_type), as_list=True)[0][0]
+                                            WHERE DATE(`from_time`) >= %(from_date)s AND DATE(`from_time`) <= %(to_date)s
+                                            AND `docstatus` = 1 AND `activity_type` = %(activity_type)s AND `parent` IN (
+                                                SELECT `name` FROM `tabTimesheet` WHERE `employee` = %(employee)s
+                                            )""", {"from_date": from_date, "to_date": to_date, "employee": employee, "activity_type": addition.activity_type}, as_list=True)[0][0]
             if not actual_time:
                 actual_time = 0
         except:
@@ -303,7 +303,7 @@ def get_activity_type_determinations(filters, employee):
     
 def get_daily_hours(filters):
     try:
-        daily_hours = frappe.db.sql("""SELECT `daily_hours` FROM `tabDaily Hours` WHERE `company` = '{company}' LIMIT 1""".format(company=filters.company), as_list=True)[0][0]
+        daily_hours = frappe.db.sql("""SELECT `daily_hours` FROM `tabDaily Hours` WHERE `company` = %(company)s LIMIT 1""", {"company": filters.company}, as_list=True)[0][0]
     except:
         # fallback
         daily_hours = 8
@@ -312,7 +312,7 @@ def get_daily_hours(filters):
 @frappe.whitelist()
 def get_company():
     user = frappe.session.user
-    employee = frappe.db.sql("""SELECT `name` FROM `tabEmployee` WHERE `user_id` = '{user}'""".format(user=user), as_dict=True)
+    employee = frappe.db.sql("""SELECT `name` FROM `tabEmployee` WHERE `user_id` = %(user)s""", {"user": user}, as_dict=True)
     try:
         employee_name = employee[0].name
         employee = frappe.get_doc("Employee", employee_name)

@@ -24,39 +24,39 @@ def get_columns(filters):
     ]
 
 def get_data(filters):
-    # fetch accounts
+    values = {key: filters.get(key) for key in ("company", "from_date", "to_date", "from_account", "to_account", "cost_center")}
     account_conditions = ""
     transaction_conditions = ""
-    if filters.from_account:
-        account_conditions += " AND `account_number` >= {0} ".format(filters.from_account)
-    if filters.to_account:
-        account_conditions += " AND `account_number` <= {0} ".format(filters.to_account)
-    if filters.cost_center:
-        transaction_conditions += """ AND `cost_center` = "{0}" """.format(filters.cost_center)
-        
-    accounts = frappe.db.sql("""SELECT `name`
+    if values["from_account"]:
+        account_conditions += " AND `account_number` >= CAST(%(from_account)s AS DECIMAL(30, 10))"
+    if values["to_account"]:
+        account_conditions += " AND `account_number` <= CAST(%(to_account)s AS DECIMAL(30, 10))"
+    if values["cost_center"]:
+        transaction_conditions = " AND `cost_center` = %(cost_center)s"
+
+    accounts = frappe.db.sql(f"""SELECT `name`
         FROM `tabAccount`
         WHERE `disabled` = 0
           AND `is_group` = 0
-          AND `company` = "{company}"
-          {conditions}
-          ORDER BY `name` ASC;""".format(company=filters.company, conditions=account_conditions), as_dict=True)
-    
+          AND `company` = %(company)s
+          {account_conditions}
+        ORDER BY `name` ASC""", values, as_dict=True)
+
     data = []
     # compute each account
     for account in accounts:
+        transaction_values = dict(values, account=account["name"])
         # insert account head
         data.append({'remarks': account['name']})
         # get opening balance
-        opening_balance = frappe.db.sql("""SELECT 
+        opening_balance = frappe.db.sql(f"""SELECT
                 IFNULL(SUM(`debit`), 0) AS `debit`,
                 IFNULL(SUM(`credit`), 0) AS `credit`
             FROM `tabGL Entry`
-            WHERE `account` = "{account}"
+            WHERE `account` = %(account)s
               AND `docstatus` = 1
-              AND DATE(`posting_date`) < "{from_date}"
-              {conditions};""".format(conditions=transaction_conditions,
-            account=account['name'], from_date=filters.from_date), as_dict=True)[0]
+              AND DATE(`posting_date`) < %(from_date)s
+              {transaction_conditions};""", transaction_values, as_dict=True)[0]
         if opening_balance['debit'] > opening_balance['credit']:
             opening_debit = opening_balance['debit'] - opening_balance['credit']
             opening_credit = 0
@@ -72,7 +72,7 @@ def get_data(filters):
             'remarks': _("Opening")
         })
         # get positions
-        positions = frappe.db.sql("""SELECT 
+        positions = frappe.db.sql(f"""SELECT
                 `posting_date` AS `posting_date`,
                 `debit` AS `debit`,
                 `credit` AS `credit`,
@@ -81,13 +81,12 @@ def get_data(filters):
                 `voucher_no` AS `voucher`,
                 `against` AS `against`
             FROM `tabGL Entry`
-            WHERE `account` = "{account}"
+            WHERE `account` = %(account)s
               AND `docstatus` = 1
-              AND DATE(`posting_date`) >= "{from_date}"
-              AND DATE(`posting_date`) <= "{to_date}"
-              {conditions}
-            ORDER BY `posting_date` ASC;""".format(conditions=transaction_conditions,
-            account=account['name'], from_date=filters.from_date, to_date=filters.to_date), as_dict=True)
+              AND DATE(`posting_date`) >= %(from_date)s
+              AND DATE(`posting_date`) <= %(to_date)s
+              {transaction_conditions}
+            ORDER BY `posting_date` ASC;""", transaction_values, as_dict=True)
         for position in positions:
             opening_debit += position['debit']
             opening_credit += position['credit']

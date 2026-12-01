@@ -27,7 +27,7 @@ function activation_wizard(frm) {
                 primary_action: function(){
                     d.hide();
                     // depending on the stage, initiate next step
-                    if (response.stage === 0) {
+                    if (response.message.stage === 0) {
                         // do nothing, user needs to fill in the form
                     } else if (response.message.stage === 1) {
                         // create keys
