@@ -9,8 +9,24 @@ frappe.ui.form.on('Purchase Invoice', {
         if (frm.doc.__islocal) {
             pull_supplier_defaults(frm);
         }
-        if ((frm.doc.docstatus === 1) && (frm.doc.is_proposed === 1)) {
-            cur_frm.dashboard.add_comment(__('This document has been transmitted to the bank for payment'), 'blue', true);
+        if ((frm.doc.docstatus === 1) && frm.doc.current_payment_proposal && frm.doc.payment_proposal_status) {
+            const status = __(frm.doc.payment_proposal_status);
+            const proposal = frappe.utils.escape_html(frm.doc.current_payment_proposal);
+            const route = `/app/payment-proposal/${encodeURIComponent(frm.doc.current_payment_proposal)}`;
+            const colors = {
+                "Transmission uncertain": "red",
+                "Multiple active proposals": "red",
+                "Submitted - not sent": "orange",
+                "Sending to bank": "orange",
+                "Transmitted to bank": "green"
+            };
+            cur_frm.dashboard.add_comment(
+                `<a href="${route}">${proposal}</a> &mdash; ${frappe.utils.escape_html(status)}`,
+                colors[frm.doc.payment_proposal_status] || 'blue',
+                true
+            );
+        } else if ((frm.doc.docstatus === 1) && (frm.doc.is_proposed === 1)) {
+            cur_frm.dashboard.add_comment(__('Payment proposal status needs refresh'), 'orange', true);
         }
         
         check_supplier_payment_details(frm);

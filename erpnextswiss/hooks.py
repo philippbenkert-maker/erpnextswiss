@@ -174,6 +174,13 @@ doc_events = {
     "Contact": {
         "on_update": "erpnextswiss.erpnextswiss.nextcloud.contacts.send_contact_to_nextcloud",
         "on_trash": "erpnextswiss.erpnextswiss.nextcloud.contacts.delete_contact_from_nextcloud"
+    },
+    "Payment Proposal": {
+        "after_insert": "erpnextswiss.erpnextswiss.payment_proposal_status.sync_payment_proposal_projection",
+        "on_update": "erpnextswiss.erpnextswiss.payment_proposal_status.sync_payment_proposal_projection",
+        "on_submit": "erpnextswiss.erpnextswiss.payment_proposal_status.sync_payment_proposal_projection",
+        "on_cancel": "erpnextswiss.erpnextswiss.payment_proposal_status.sync_payment_proposal_projection",
+        "after_delete": "erpnextswiss.erpnextswiss.payment_proposal_status.sync_payment_proposal_projection",
     }
 }
 
@@ -259,6 +266,8 @@ fixtures = [
             "Payment Terms Template-column_skonto",
             "Payment Terms Template-skonto_percent",
             "Purchase Invoice-is_proposed",
+            "Purchase Invoice-current_payment_proposal",
+            "Purchase Invoice-payment_proposal_status",
             "Customer-section_banking",
             "Customer-lsv_code",
             "Customer-lsv_date",

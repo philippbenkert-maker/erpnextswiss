@@ -5,3 +5,4 @@ erpnextswiss.patches.v1_15_3.prepare_datatrans_methods
 erpnextswiss.patches.v1_29_4.set_vacation_hours_based_on
 erpnextswiss.patches.v1_29_5.setup_kt_payroll_accounts
 erpnextswiss.patches.v1_34_7.enable_unreferenced_exact_bank_reconciliation
+erpnextswiss.patches.v1_34_8.backfill_purchase_invoice_payment_proposal_status

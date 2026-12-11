@@ -18,6 +18,9 @@ from erpnextswiss.erpnextswiss.iso20022 import (
     creditor_agent_bic,
 )
 from erpnextswiss.erpnextswiss.xml import validate_xml_against_xsd
+from erpnextswiss.erpnextswiss.payment_proposal_status import (
+    assert_no_other_active_payment_proposal,
+)
 import html          # used to escape xml content
 from frappe.utils import cint, get_url_to_form, getdate, rounded
 from unidecode import unidecode     # used to remove German/French-type special characters from bank identifieres
@@ -60,6 +63,7 @@ XML_SCHEMA_FILES = {
 
 class PaymentProposal(Document):
     def validate(self):
+        assert_no_other_active_payment_proposal(self)
         # check company settigs
         company_address = get_primary_address(target_name=self.company, target_type="Company")
         if (not company_address
@@ -104,6 +108,12 @@ class PaymentProposal(Document):
             if not emp.bank_ac_no:
                 frappe.throw( _("Employee <a href=\"/desk#Form/Employee/{0}\">{0}</a> has no bank account number.").format(emp.name) )
         return
+
+    def before_cancel(self):
+        if self.get("ebics_transfer_status"):
+            frappe.throw(
+                _("A payment proposal with an EBICS transmission or transmission attempt cannot be cancelled. Check and reconcile the bank outcome first.")
+            )
         
     def on_submit(self):
         if (len(self.purchase_invoices) + len(self.expenses) + len(self.salaries)) == 0:

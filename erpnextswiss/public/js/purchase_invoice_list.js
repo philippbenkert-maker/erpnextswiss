@@ -1,9 +1,23 @@
 frappe.listview_settings['Purchase Invoice'] = {
     add_fields: ["supplier", "supplier_name", "base_grand_total", "outstanding_amount", "due_date", "company",
-        "currency", "is_return", "release_date", "on_hold"],
+        "currency", "is_return", "release_date", "on_hold", "is_proposed",
+        "current_payment_proposal", "payment_proposal_status"],
     get_indicator: function(doc) {
-        if (doc.is_proposed && flt(doc.outstanding_amount)!=0 && doc.docstatus==1) {
-            return [__("in Payment Proposal"), "green", `is_proposed,=,1`];
+        if (doc.payment_proposal_status && doc.docstatus==1) {
+            const colors = {
+                "Draft proposal": "blue",
+                "Submitted - not sent": "orange",
+                "Sending to bank": "orange",
+                "Transmitted to bank": "green",
+                "Awaiting bank VEU": "blue",
+                "Awaiting bank outcome": "blue",
+                "Transmission uncertain": "red",
+                "Multiple active proposals": "red"
+            };
+            return [__(doc.payment_proposal_status), colors[doc.payment_proposal_status] || "gray",
+                `payment_proposal_status,=,${doc.payment_proposal_status}`];
+        } else if (doc.is_proposed && flt(doc.outstanding_amount)!=0 && doc.docstatus==1) {
+            return [__("Payment proposal status needs refresh"), "orange", `is_proposed,=,1`];
         } else {
             if(flt(doc.outstanding_amount) < 0 && doc.docstatus == 1) {
                 return [__("Debit Note Issued"), "darkgrey", "outstanding_amount,<,0"]

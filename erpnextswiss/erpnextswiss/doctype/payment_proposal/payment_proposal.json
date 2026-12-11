@@ -183,7 +183,7 @@
    "fieldname": "ebics_transfer_status",
    "fieldtype": "Select",
    "label": "EBICS transfer status",
-   "options": "\nSending\nAwaiting bank VEU\nAwaiting bank outcome (pre-VEU)\nTransmission uncertain",
+   "options": "\nSending\nTransmitted\nAwaiting bank VEU\nAwaiting bank outcome (pre-VEU)\nTransmission uncertain",
    "read_only": 1,
    "no_copy": 1
   },

@@ -23,6 +23,15 @@ from datetime import date, datetime
 from xml.etree import ElementTree
 
 
+def sync_payment_proposal_projection(doc):
+    """Load the optional projection only when a payment is actually attempted."""
+    from erpnextswiss.erpnextswiss.payment_proposal_status import (
+        sync_payment_proposal_projection as sync,
+    )
+
+    return sync(doc)
+
+
 def _xml_name(element):
     return element.tag.rsplit('}', 1)[-1]
 
@@ -280,6 +289,13 @@ class ebicsConnection(Document):
         self.check_permission("write")
         payment = frappe.get_doc("Payment Proposal", payment_proposal)
         payment.check_permission("write")
+
+        if payment.docstatus != 1 or payment.company != self.company:
+            frappe.throw(_("Only submitted proposals for this EBICS connection's company may be sent."))
+        account = frappe.get_doc('Account', payment.pay_from_account)
+        debtor_iban = ''.join((account.iban or '').split()).upper()
+        if not debtor_iban or account.company != self.company:
+            frappe.throw(_("The debit account has no valid IBAN for this company."))
         
         # ebics v3.0 BTU/BTD
         payment_btf = {
@@ -297,28 +313,22 @@ class ebicsConnection(Document):
         
         # upload data using v3.0 (H005)
         client = self.get_client()
-        if not cint(self.get('require_veu')):
-            client.BTU(CCT, xml_transaction)
-            return {'status': 'transmitted'}
+        require_veu = cint(self.get('require_veu'))
+        if require_veu:
+            try:
+                transport_only = _has_transport_permission(
+                    client.HTD(), debtor_iban, payment_btf,
+                    min_signatures=max(1, cint(self.get('veu_signatures_required'))),
+                )
+            except (ElementTree.ParseError, TypeError, ValueError):
+                transport_only = False
+            if not transport_only:
+                frappe.throw(_("EBICS payment blocked: the bank has not confirmed a T (transport-only) permission and the configured VEU signature quorum for this debit account and payment format. Ask the bank to enable VEU; an E signature could execute the payment immediately."))
 
-        if payment.docstatus != 1 or payment.company != self.company:
-            frappe.throw(_("Only submitted proposals for this EBICS connection's company may be sent."))
-        account = frappe.get_doc('Account', payment.pay_from_account)
-        debtor_iban = ''.join((account.iban or '').split()).upper()
-        if not debtor_iban or account.company != self.company:
-            frappe.throw(_("The debit account has no valid IBAN for this company."))
-        try:
-            transport_only = _has_transport_permission(
-                client.HTD(), debtor_iban, payment_btf,
-                min_signatures=max(1, cint(self.get('veu_signatures_required'))),
-            )
-        except (ElementTree.ParseError, TypeError, ValueError):
-            transport_only = False
-        if not transport_only:
-            frappe.throw(_("EBICS payment blocked: the bank has not confirmed a T (transport-only) permission and the configured VEU signature quorum for this debit account and payment format. Ask the bank to enable VEU; an E signature could execute the payment immediately."))
-
-        # Persist the attempt before contacting the bank. On a timeout or crash, an
-        # operator must reconcile the order instead of accidentally submitting twice.
+        # Persist the attempt before contacting the bank. Until the bank confirms the
+        # result, the durable state must remain fail-closed: a timeout or process crash
+        # leaves an explicitly uncertain transfer instead of a misleading "Sending"
+        # state that could look like an indefinitely running job.
         locked = frappe.db.sql(
             "SELECT ebics_transfer_status FROM `tabPayment Proposal` WHERE name = %s FOR UPDATE",
             payment.name,
@@ -326,24 +336,28 @@ class ebicsConnection(Document):
         if not locked or locked[0][0]:
             frappe.throw(_("This payment proposal has already been sent or attempted via EBICS. Check the bank status before any new submission."))
         frappe.db.set_value('Payment Proposal', payment.name, {
-            'ebics_transfer_status': 'Sending',
+            'ebics_transfer_status': 'Transmission uncertain',
             'ebics_transfer_message_id': bank_file.get('message_id'),
         }, update_modified=False)
+        sync_payment_proposal_projection(payment)
         frappe.db.commit()
         try:
             order_id = client.BTU(CCT, xml_transaction)
         except Exception:
             frappe.db.set_value('Payment Proposal', payment.name,
                                 'ebics_transfer_status', 'Transmission uncertain', update_modified=False)
+            sync_payment_proposal_projection(payment)
             frappe.db.commit()
             raise
         order_id = order_id if isinstance(order_id, str) else ''
+        final_status = 'Awaiting bank VEU' if require_veu else 'Transmitted'
         frappe.db.set_value('Payment Proposal', payment.name, {
-            'ebics_transfer_status': 'Awaiting bank VEU',
+            'ebics_transfer_status': final_status,
             'ebics_transfer_order_id': order_id,
         }, update_modified=False)
+        sync_payment_proposal_projection(payment)
         frappe.db.commit()
-        return {'status': 'awaiting_bank_veu', 'order_id': order_id,
+        return {'status': 'awaiting_bank_veu' if require_veu else 'transmitted', 'order_id': order_id,
                 'message_id': bank_file.get('message_id')}
         
             

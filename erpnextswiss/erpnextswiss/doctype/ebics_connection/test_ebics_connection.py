@@ -109,13 +109,15 @@ class TestebicsConnection(unittest.TestCase):
 		with patch.object(frappe, 'get_doc', side_effect=[payment, account]), \
 			patch.object(frappe.db, 'sql', return_value=[('',)]) as sql, \
 			patch.object(frappe.db, 'set_value') as set_value, \
+			patch("erpnextswiss.erpnextswiss.doctype.ebics_connection.ebics_connection.sync_payment_proposal_projection") as sync, \
 			patch.object(frappe.db, 'commit') as commit:
 			result = connection.execute_payment('PAY-0001')
 		self.assertEqual(result['status'], 'awaiting_bank_veu')
 		self.assertEqual(result['order_id'], 'AAAD')
 		client.BTU.assert_called_once_with(btf.return_value, '<Document />')
-		self.assertEqual(set_value.call_args_list[0].args[2]['ebics_transfer_status'], 'Sending')
+		self.assertEqual(set_value.call_args_list[0].args[2]['ebics_transfer_status'], 'Transmission uncertain')
 		self.assertEqual(set_value.call_args_list[1].args[2]['ebics_transfer_status'], 'Awaiting bank VEU')
+		self.assertEqual(sync.call_count, 2)
 		self.assertEqual(commit.call_count, 2)
 
 	@patch("erpnextswiss.erpnextswiss.doctype.ebics_connection.ebics_connection.BusinessTransactionFormat")
@@ -166,17 +168,25 @@ class TestebicsConnection(unittest.TestCase):
 		connection = ebicsConnection({
 			"doctype": "ebics Connection",
 			"name": "AKB",
+			"company": "KT",
 			"scope": "CH",
 			"payment_btf_version": "09",
 		})
 		connection.check_permission = MagicMock()
 		connection.get_client = MagicMock()
-		payment = MagicMock()
-		payment.create_bank_file.return_value = {"content": "<Document />"}
+		payment = MagicMock(docstatus=1, company="KT", pay_from_account="BANK")
+		payment.name = "PAY-0001"
+		payment.create_bank_file.return_value = {"content": "<Document />", "message_id": "MSG-1"}
+		account = MagicMock(iban="CH8600761649749632002", company="KT")
 
-		with patch.object(frappe, "get_doc", return_value=payment):
-			connection.execute_payment("PAY-0001")
+		with patch.object(frappe, "get_doc", side_effect=[payment, account]), \
+			patch.object(frappe.db, "sql", return_value=[('',)]), \
+			patch.object(frappe.db, "set_value") as set_value, \
+			patch.object(frappe.db, "commit") as commit, \
+			patch("erpnextswiss.erpnextswiss.doctype.ebics_connection.ebics_connection.sync_payment_proposal_projection") as sync:
+			result = connection.execute_payment("PAY-0001")
 
+		self.assertEqual(result["status"], "transmitted")
 		btf.assert_called_once_with(
 			service="MCT",
 			msg_name="pain.001",
@@ -188,6 +198,75 @@ class TestebicsConnection(unittest.TestCase):
 			"<Document />",
 		)
 		connection.get_client.return_value.BTD.assert_not_called()
+		self.assertEqual(set_value.call_args_list[0].args[2]["ebics_transfer_status"], "Transmission uncertain")
+		self.assertEqual(set_value.call_args_list[1].args[2]["ebics_transfer_status"], "Transmitted")
+		self.assertEqual(sync.call_count, 2)
+		self.assertEqual(commit.call_count, 2)
+
+	@patch("erpnextswiss.erpnextswiss.doctype.ebics_connection.ebics_connection.BusinessTransactionFormat")
+	def test_non_veu_bank_error_leaves_a_durable_uncertain_attempt(self, btf):
+		connection = ebicsConnection({
+			"doctype": "ebics Connection", "name": "AKB", "company": "KT", "require_veu": 0,
+		})
+		connection.check_permission = MagicMock()
+		client = MagicMock()
+		client.BTU.side_effect = RuntimeError("bank connection lost")
+		connection.get_client = MagicMock(return_value=client)
+		payment = MagicMock(docstatus=1, company="KT", pay_from_account="BANK")
+		payment.name = "PAY-0001"
+		payment.create_bank_file.return_value = {"content": "<Document />", "message_id": "MSG-3"}
+		account = MagicMock(iban="CH8600761649749632002", company="KT")
+
+		with patch.object(frappe, "get_doc", side_effect=[payment, account]), \
+			patch.object(frappe.db, "sql", return_value=[('',)]), \
+			patch.object(frappe.db, "set_value") as set_value, \
+			patch.object(frappe.db, "commit") as commit, \
+			patch("erpnextswiss.erpnextswiss.doctype.ebics_connection.ebics_connection.sync_payment_proposal_projection") as sync:
+			with self.assertRaisesRegex(RuntimeError, "bank connection lost"):
+				connection.execute_payment("PAY-0001")
+
+		self.assertEqual(
+			[call.args[2]["ebics_transfer_status"] if isinstance(call.args[2], dict) else call.args[3]
+			 for call in set_value.call_args_list],
+			["Transmission uncertain", "Transmission uncertain"],
+		)
+		self.assertEqual(sync.call_count, 2)
+		self.assertEqual(commit.call_count, 2)
+
+	@patch("erpnextswiss.erpnextswiss.doctype.ebics_connection.ebics_connection.BusinessTransactionFormat")
+	def test_non_veu_rejects_draft_before_bank_contact(self, btf):
+		connection = ebicsConnection({
+			"doctype": "ebics Connection", "name": "AKB", "company": "KT", "require_veu": 0,
+		})
+		connection.check_permission = MagicMock()
+		connection.get_client = MagicMock()
+		payment = MagicMock(docstatus=0, company="KT", pay_from_account="BANK")
+		payment.name = "PAY-0001"
+		with patch.object(frappe, "get_doc", return_value=payment):
+			with self.assertRaises(Exception):
+				connection.execute_payment("PAY-0001")
+		connection.get_client.assert_not_called()
+		payment.create_bank_file.assert_not_called()
+
+	@patch("erpnextswiss.erpnextswiss.doctype.ebics_connection.ebics_connection.BusinessTransactionFormat")
+	def test_non_veu_never_resends_a_recorded_attempt(self, btf):
+		connection = ebicsConnection({
+			"doctype": "ebics Connection", "name": "AKB", "company": "KT", "require_veu": 0,
+		})
+		connection.check_permission = MagicMock()
+		client = MagicMock()
+		connection.get_client = MagicMock(return_value=client)
+		payment = MagicMock(docstatus=1, company="KT", pay_from_account="BANK")
+		payment.name = "PAY-0001"
+		payment.create_bank_file.return_value = {"content": "<Document />", "message_id": "MSG-2"}
+		account = MagicMock(iban="CH8600761649749632002", company="KT")
+		with patch.object(frappe, "get_doc", side_effect=[payment, account]), \
+			patch.object(frappe.db, "sql", return_value=[("Transmitted",)]), \
+			patch.object(frappe.db, "set_value") as set_value:
+			with self.assertRaises(Exception):
+				connection.execute_payment("PAY-0001")
+		client.BTU.assert_not_called()
+		set_value.assert_not_called()
 
 	@patch("erpnextswiss.erpnextswiss.doctype.ebics_connection.ebics_connection.frappe.get_doc")
 	def test_whitelisted_execute_payment_loads_connection(self, get_doc):
