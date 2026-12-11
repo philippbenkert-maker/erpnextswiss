@@ -4,18 +4,48 @@ from datetime import date
 from decimal import Decimal
 from hashlib import sha256
 import json
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 import frappe
 
 from erpnextswiss.erpnextswiss import ebics_automation as automation
+from erpnextswiss.patches.v1_34_7 import enable_unreferenced_exact_bank_reconciliation as enable_patch
 from erpnextswiss.erpnextswiss.tests.test_bank_file_admission import xml
 from erpnextswiss.scripts.bank_file_admission import BankFileError
 from erpnextswiss.scripts.bank_camt_preview import prepare_camt_archive
 
 
 class TestEbicsAutomation(TestCase):
+    def test_unreferenced_exact_reconciliation_is_enabled_by_default(self):
+        schema_path = (Path(automation.__file__).parent / "doctype" / "ebics_connection"
+                       / "ebics_connection.json")
+        fields = {row["fieldname"]: row for row in json.loads(
+            schema_path.read_text(encoding="utf-8"))["fields"] if row.get("fieldname")}
+        self.assertEqual(fields["auto_reconcile_unreferenced_exact_matches"]["default"], "1")
+
+    def test_migration_enables_unreferenced_exact_reconciliation_for_existing_connections(self):
+        db = MagicMock()
+        db.has_column.return_value = True
+        with (patch.object(enable_patch.frappe, "db", db),
+              patch.object(enable_patch.frappe, "get_all", return_value=["AKB", "TEST"])):
+            enable_patch.execute()
+        self.assertEqual(db.set_value.call_args_list, [
+            (("ebics Connection", "AKB", enable_patch.FIELDNAME, 1),
+             {"update_modified": False}),
+            (("ebics Connection", "TEST", enable_patch.FIELDNAME, 1),
+             {"update_modified": False}),
+        ])
+
+        db.reset_mock()
+        db.has_column.return_value = False
+        with (patch.object(enable_patch.frappe, "db", db),
+              patch.object(enable_patch.frappe, "get_all") as get_all):
+            enable_patch.execute()
+        get_all.assert_not_called()
+        db.set_value.assert_not_called()
+
     def test_payload_is_deterministic_and_keeps_xml_bytes(self):
         one = automation._archive_bytes({"z": b"<Document>one</Document>", "a": "<Document>two</Document>"})
         two = automation._archive_bytes({"a": "<Document>two</Document>", "z": b"<Document>one</Document>"})
@@ -126,6 +156,425 @@ class TestEbicsAutomation(TestCase):
         with patch.object(automation.frappe, "get_doc", side_effect=self._multi_invoices()):
             self.assertIsNone(automation._strict_invoice_candidates(connection, statement, entry))
 
+    def test_unreferenced_purchase_payment_accepts_one_unique_open_invoice_set(self):
+        statement, entry = self._unreferenced_purchase_candidate(119.20)
+        connection = frappe._dict(
+            company="KT Wärmesysteme AG",
+            auto_reconcile_unreferenced_exact_matches=1,
+        )
+        invoices = self._unreferenced_purchase_invoices()
+        with (patch.object(automation.frappe, "get_all", side_effect=[
+                  [frappe._dict(name="SUP-1", supplier_name="Supplier AG")],
+                  [frappe._dict(name=row.name, outstanding_amount=row.outstanding_amount, is_return=0)
+                   for row in invoices],
+              ]) as get_all,
+              patch.object(automation.frappe, "get_doc", side_effect=invoices)):
+            accepted = automation._strict_invoice_candidates(connection, statement, entry)
+        self.assertEqual([invoice.name for invoice in accepted[2]], ["PINV-1", "PINV-2"])
+        self.assertEqual(accepted[0]["invoice_match_basis"], "unique_open_amount_set")
+        invoice_filters = get_all.call_args_list[1].kwargs["filters"]
+        self.assertIn(["posting_date", "<=", "2026-12-02"], invoice_filters)
+
+    def test_exact_payment_term_requires_one_fully_open_schedule_row(self):
+        invoice = frappe._dict(
+            payment_terms_template="Net 30",
+            payment_schedule=[frappe._dict(payment_term="Net 30", outstanding=119.20)],
+        )
+        with patch.object(automation.frappe, "db", MagicMock()) as db:
+            db.get_value.return_value = 1
+            self.assertEqual(
+                automation._exact_payment_term(invoice, Decimal("119.20")), "Net 30")
+
+            invoice.payment_schedule.insert(
+                0, frappe._dict(payment_term="Deposit", outstanding=0))
+            self.assertEqual(
+                automation._exact_payment_term(invoice, Decimal("119.20")), "Net 30")
+
+            invoice.payment_schedule.append(
+                frappe._dict(payment_term="Net 60", outstanding=1))
+            self.assertIsNone(
+                automation._exact_payment_term(invoice, Decimal("120.20")))
+
+            invoice.payment_schedule = [
+                frappe._dict(payment_term="Net 30", outstanding=100)]
+            self.assertIsNone(
+                automation._exact_payment_term(invoice, Decimal("119.20")))
+
+            db.get_value.return_value = 0
+            self.assertEqual(
+                automation._exact_payment_term(invoice, Decimal("119.20")), "")
+
+    def test_unreferenced_purchase_payment_rejects_ambiguous_exact_combinations(self):
+        statement, entry = self._unreferenced_purchase_candidate(100)
+        connection = frappe._dict(
+            company="KT Wärmesysteme AG",
+            auto_reconcile_unreferenced_exact_matches=1,
+        )
+        rows = [
+            frappe._dict(name="PINV-100", outstanding_amount=100, is_return=0),
+            frappe._dict(name="PINV-40", outstanding_amount=40, is_return=0),
+            frappe._dict(name="PINV-60", outstanding_amount=60, is_return=0),
+        ]
+        with patch.object(automation.frappe, "get_all", side_effect=[
+                [frappe._dict(name="SUP-1", supplier_name="Supplier AG")], rows]):
+            self.assertIsNone(automation._strict_invoice_candidates(connection, statement, entry))
+
+    def test_unreferenced_purchase_payment_rejects_equal_single_invoices(self):
+        statement, entry = self._unreferenced_purchase_candidate(100)
+        connection = frappe._dict(
+            company="KT Wärmesysteme AG",
+            auto_reconcile_unreferenced_exact_matches=1,
+        )
+        rows = [
+            frappe._dict(name="PINV-A", outstanding_amount=100, is_return=0),
+            frappe._dict(name="PINV-B", outstanding_amount=100, is_return=0),
+        ]
+        with patch.object(automation.frappe, "get_all", side_effect=[
+                [frappe._dict(name="SUP-1", supplier_name="Supplier AG")], rows]):
+            self.assertIsNone(automation._strict_invoice_candidates(connection, statement, entry))
+
+    def test_unreferenced_purchase_payment_uses_exact_decimal_cents(self):
+        statement, entry = self._unreferenced_purchase_candidate(4.35)
+        connection = frappe._dict(
+            company="KT Wärmesysteme AG",
+            auto_reconcile_unreferenced_exact_matches=1,
+        )
+        query_invoice = frappe._dict(name="PINV-ROUND", outstanding_amount=4.35, is_return=0)
+        invoice = frappe._dict(
+            name="PINV-ROUND", docstatus=1, company="KT Wärmesysteme AG",
+            supplier="SUP-1", outstanding_amount=4.35, currency="CHF",
+            posting_date="2026-12-02", is_return=0, bill_no="ROUND-1",
+            esr_reference=None, esr_reference_number=None, reference_number_full=None,
+        )
+        with (patch.object(automation.frappe, "get_all", side_effect=[
+                  [frappe._dict(name="SUP-1", supplier_name="Supplier AG")], [query_invoice]]),
+              patch.object(automation.frappe, "get_doc", return_value=invoice)):
+            accepted = automation._strict_invoice_candidates(connection, statement, entry)
+        self.assertEqual(accepted[3], Decimal("4.35"))
+
+    def test_unreferenced_purchase_payment_accepts_one_unique_three_invoice_set(self):
+        statement, entry = self._unreferenced_purchase_candidate(120)
+        connection = frappe._dict(
+            company="KT Wärmesysteme AG",
+            auto_reconcile_unreferenced_exact_matches=1,
+        )
+        query_rows = [
+            frappe._dict(name="PINV-30", outstanding_amount=30, is_return=0),
+            frappe._dict(name="PINV-40", outstanding_amount=40, is_return=0),
+            frappe._dict(name="PINV-50", outstanding_amount=50, is_return=0),
+        ]
+        invoices = [frappe._dict(
+            name=row.name, docstatus=1, company="KT Wärmesysteme AG", supplier="SUP-1",
+            outstanding_amount=row.outstanding_amount, currency="CHF",
+            posting_date="2026-12-01", is_return=0, bill_no=row.name,
+            esr_reference=None, esr_reference_number=None, reference_number_full=None,
+        ) for row in query_rows]
+        with (patch.object(automation.frappe, "get_all", side_effect=[
+                  [frappe._dict(name="SUP-1", supplier_name="Supplier AG")], query_rows]),
+              patch.object(automation.frappe, "get_doc", side_effect=invoices)):
+            accepted = automation._strict_invoice_candidates(connection, statement, entry)
+        self.assertEqual([row.name for row in accepted[2]], ["PINV-30", "PINV-40", "PINV-50"])
+
+    def test_unreferenced_purchase_payment_rejects_more_than_twenty_open_invoices(self):
+        statement, entry = self._unreferenced_purchase_candidate(119.20)
+        connection = frappe._dict(
+            company="KT Wärmesysteme AG",
+            auto_reconcile_unreferenced_exact_matches=1,
+        )
+        rows = [frappe._dict(name=f"PINV-{index}", outstanding_amount=1, is_return=0)
+                for index in range(21)]
+        with (patch.object(automation.frappe, "get_all", side_effect=[
+                  [frappe._dict(name="SUP-1", supplier_name="Supplier AG")], rows]),
+              patch.object(automation.frappe, "get_doc") as get_doc):
+            self.assertIsNone(automation._strict_invoice_candidates(connection, statement, entry))
+        get_doc.assert_not_called()
+
+    def test_unreferenced_purchase_payment_rechecks_future_and_return_invoice_under_lock(self):
+        statement, entry = self._unreferenced_purchase_candidate(119.20)
+        connection = frappe._dict(
+            company="KT Wärmesysteme AG",
+            auto_reconcile_unreferenced_exact_matches=1,
+        )
+        query_rows = [
+            frappe._dict(name="PINV-1", outstanding_amount=60.20, is_return=0),
+            frappe._dict(name="PINV-2", outstanding_amount=59.00, is_return=0),
+        ]
+        invoices = self._unreferenced_purchase_invoices()
+        invoices[1].posting_date = "2026-12-03"
+        with (patch.object(automation.frappe, "get_all", side_effect=[
+                  [frappe._dict(name="SUP-1", supplier_name="Supplier AG")], query_rows]),
+              patch.object(automation.frappe, "get_doc", side_effect=invoices) as get_doc):
+            self.assertIsNone(automation._strict_invoice_candidates(connection, statement, entry))
+        self.assertTrue(all(call.kwargs == {"for_update": True}
+                            for call in get_doc.call_args_list))
+
+        invoices = self._unreferenced_purchase_invoices()
+        invoices[1].is_return = 1
+        with (patch.object(automation.frappe, "get_all", side_effect=[
+                  [frappe._dict(name="SUP-1", supplier_name="Supplier AG")], query_rows]),
+              patch.object(automation.frappe, "get_doc", side_effect=invoices)):
+            self.assertIsNone(automation._strict_invoice_candidates(connection, statement, entry))
+
+    def test_unreferenced_purchase_payment_rejects_partial_credit_and_advance_shapes(self):
+        connection = frappe._dict(
+            company="KT Wärmesysteme AG",
+            auto_reconcile_unreferenced_exact_matches=1,
+        )
+        statement, entry = self._unreferenced_purchase_candidate(100)
+        rows = [frappe._dict(name="PINV-120", outstanding_amount=120, is_return=0)]
+        with patch.object(automation.frappe, "get_all", side_effect=[
+                [frappe._dict(name="SUP-1", supplier_name="Supplier AG")], rows]):
+            self.assertIsNone(automation._strict_invoice_candidates(connection, statement, entry))
+
+        statement, entry = self._unreferenced_purchase_candidate(100)
+        entry["credit_debit"] = entry["candidates"][0]["credit_debit"] = "CRDT"
+        with patch.object(automation.frappe, "get_all") as get_all:
+            self.assertIsNone(automation._strict_invoice_candidates(connection, statement, entry))
+        get_all.assert_not_called()
+
+        statement, entry = self._unreferenced_purchase_candidate(100)
+        with patch.object(automation.frappe, "get_all", side_effect=[
+                [frappe._dict(name="SUP-1", supplier_name="Supplier AG")], []]):
+            self.assertIsNone(automation._strict_invoice_candidates(connection, statement, entry))
+
+    def test_unreferenced_purchase_payment_requires_opt_in_and_exact_supplier_identity(self):
+        statement, entry = self._unreferenced_purchase_candidate(119.20)
+        disabled = frappe._dict(company="KT Wärmesysteme AG",
+                                auto_reconcile_unreferenced_exact_matches=0)
+        with patch.object(automation.frappe, "get_all") as get_all:
+            self.assertIsNone(automation._strict_invoice_candidates(disabled, statement, entry))
+        get_all.assert_not_called()
+
+        enabled = frappe._dict(company="KT Wärmesysteme AG",
+                               auto_reconcile_unreferenced_exact_matches=1)
+        with patch.object(automation.frappe, "get_all", return_value=[
+                frappe._dict(name="OTHER-SUPPLIER", supplier_name="Supplier AG")]):
+            self.assertIsNone(automation._strict_invoice_candidates(enabled, statement, entry))
+
+    def test_unreferenced_purchase_payment_rejects_competing_submitted_payment(self):
+        statement, entry = self._unreferenced_purchase_candidate(119.20)
+        statement["account"] = "AKB bank account"
+        candidate = entry["candidates"][0]
+        connection = frappe._dict(company="KT Wärmesysteme AG")
+        existing = frappe._dict(
+            paid_amount=119.20,
+            received_amount=119.20,
+            paid_from_account_currency="CHF",
+            paid_to_account_currency="CHF",
+        )
+        with patch.object(automation.frappe, "get_all", return_value=[existing]) as get_all:
+            self.assertTrue(automation._has_competing_submitted_payment(
+                connection, statement, candidate, Decimal("119.20")))
+        filters = get_all.call_args.kwargs["filters"]
+        self.assertEqual(filters["party"], "SUP-1")
+        self.assertEqual(filters["posting_date"],
+                         ("between", ["2026-11-29", "2026-12-05"]))
+
+        other_currency = frappe._dict(
+            paid_amount=119.20,
+            received_amount=119.20,
+            paid_from_account_currency="EUR",
+            paid_to_account_currency="EUR",
+        )
+        with patch.object(automation.frappe, "get_all", return_value=[other_currency]):
+            self.assertFalse(automation._has_competing_submitted_payment(
+                connection, statement, candidate, Decimal("119.20")))
+
+        statement["currency"] = "EUR"
+        foreign_payment = frappe._dict(
+            paid_amount=119.20,
+            received_amount=109.17,
+            paid_from_account_currency="EUR",
+            paid_to_account_currency="CHF",
+        )
+        with patch.object(automation.frappe, "get_all", return_value=[foreign_payment]):
+            self.assertTrue(automation._has_competing_submitted_payment(
+                connection, statement, candidate, Decimal("119.20")))
+
+    def test_exact_payment_exchange_rates_require_a_positive_foreign_rate(self):
+        cached_values = {
+            ("Company", "KT Wärmesysteme AG", "default_currency"): "CHF",
+            ("Account", "BANK-EUR", "account_currency"): "EUR",
+            ("Account", "PAYABLE-CHF", "account_currency"): "CHF",
+        }
+        with (patch.object(automation.frappe, "get_cached_value",
+                           side_effect=lambda *args: cached_values[args]),
+              patch("erpnext.setup.utils.get_exchange_rate", return_value=0)):
+            self.assertIsNone(automation._exact_payment_exchange_rates(
+                "KT Wärmesysteme AG", "BANK-EUR", "PAYABLE-CHF", "2026-11-27"))
+
+        with (patch.object(automation.frappe, "get_cached_value",
+                           side_effect=lambda *args: cached_values[args]),
+              patch("erpnext.setup.utils.get_exchange_rate", return_value=0.92) as rate):
+            self.assertEqual(automation._exact_payment_exchange_rates(
+                "KT Wärmesysteme AG", "BANK-EUR", "PAYABLE-CHF", "2026-11-27"),
+                (Decimal("0.92"), Decimal("1")))
+        rate.assert_called_once_with(
+            from_currency="EUR", to_currency="CHF", transaction_date="2026-11-27")
+
+    def test_native_exchange_difference_uses_only_the_configured_account(self):
+        payment = MagicMock(difference_amount=3.25, deductions=[])
+
+        def append(_table, row):
+            payment.deductions = [frappe._dict(row)]
+
+        def save(**_kwargs):
+            payment.difference_amount = 0
+
+        payment.append.side_effect = append
+        payment.save.side_effect = save
+        values = ["EXCHANGE-ACCOUNT", "MAIN-COST-CENTER", frappe._dict(
+            company="KT Wärmesysteme AG", is_group=0, disabled=0)]
+        with patch.object(automation.frappe, "get_cached_value", side_effect=values):
+            result = automation._apply_native_exchange_difference(
+                payment, "KT Wärmesysteme AG", foreign_currency=True)
+        self.assertEqual(result["amount"], Decimal("3.25"))
+        payment.append.assert_called_once_with("deductions", {
+            "account": "EXCHANGE-ACCOUNT",
+            "cost_center": "MAIN-COST-CENTER",
+            "amount": 3.25,
+        })
+        payment.save.assert_called_once_with(ignore_permissions=True)
+
+        payment = MagicMock(difference_amount=0.01, deductions=[])
+        with self.assertRaises(BankFileError):
+            automation._apply_native_exchange_difference(
+                payment, "KT Wärmesysteme AG", foreign_currency=False)
+        payment.append.assert_not_called()
+
+    def test_new_payment_is_linked_to_the_verified_bank_transaction(self):
+        statement, entry = self._unreferenced_purchase_candidate(119.20)
+        statement["account"] = "AKB bank account"
+        connection = frappe._dict(company="KT Wärmesysteme AG")
+        payment = frappe._dict(name="ACC-PAY-1")
+        transaction = MagicMock()
+        transaction.docstatus = 1
+        transaction.company = connection.company
+        transaction.bank_account = "BANK-ACCOUNT-1"
+        transaction.payment_entries = []
+        transaction.get.side_effect = lambda key, default=None: {
+            automation._MOVEMENT_SOURCE_FIELD: "EBICS-1"
+        }.get(key, default)
+
+        def save(**kwargs):
+            transaction.status = "Reconciled"
+            transaction.unallocated_amount = 0
+            transaction.payment_entries = [frappe._dict(
+                payment_document="Payment Entry", payment_entry=payment.name,
+                allocated_amount=119.20)]
+
+        transaction.save.side_effect = save
+        with (patch.object(automation.frappe, "get_doc", return_value=transaction),
+              patch.object(automation, "_statement_bank_account", return_value="BANK-ACCOUNT-1"),
+              patch.object(automation, "_movement_shape_matches", return_value=True)):
+            automation._link_payment_to_bank_transaction(
+                connection, statement, entry, "EBICS-1", "ACC-BTN-1", payment,
+                Decimal("119.20"))
+        transaction.add_payment_entries.assert_called_once_with(
+            [{"payment_doctype": "Payment Entry", "payment_name": payment.name}],
+            is_new_voucher=True,
+        )
+        transaction.save.assert_called_once_with(ignore_permissions=True)
+
+    def test_existing_bank_transaction_allocation_blocks_automatic_link(self):
+        statement, entry = self._unreferenced_purchase_candidate(119.20)
+        statement["account"] = "AKB bank account"
+        connection = frappe._dict(company="KT Wärmesysteme AG")
+        transaction = MagicMock(
+            docstatus=1,
+            company=connection.company,
+            bank_account="BANK-ACCOUNT-1",
+            payment_entries=[frappe._dict(payment_document="Payment Entry")],
+        )
+        transaction.get.side_effect = lambda key, default=None: {
+            automation._MOVEMENT_SOURCE_FIELD: "EBICS-1"
+        }.get(key, default)
+        with (patch.object(automation.frappe, "get_doc", return_value=transaction),
+              patch.object(automation, "_statement_bank_account", return_value="BANK-ACCOUNT-1"),
+              patch.object(automation, "_movement_shape_matches", return_value=True)):
+            with self.assertRaises(BankFileError):
+                automation._link_payment_to_bank_transaction(
+                    connection, statement, entry, "EBICS-1", "ACC-BTN-1",
+                    frappe._dict(name="ACC-PAY-1"), Decimal("119.20"))
+        transaction.add_payment_entries.assert_not_called()
+
+    def test_inferred_match_submits_payment_and_reconciles_native_bank_transaction(self):
+        statement, entry = self._unreferenced_purchase_candidate(119.20)
+        statement["account"] = "AKB bank account"
+        connection = frappe._dict(company="KT Wärmesysteme AG")
+        candidate = dict(
+            entry["candidates"][0],
+            invoice_match_basis="unique_open_amount_set",
+            invoice_payment_terms={"PINV-1": "Net 30"},
+        )
+        invoices = self._unreferenced_purchase_invoices()
+        payment = MagicMock(
+            docstatus=0, company=connection.company, party="SUP-1",
+            paid_amount=119.20, received_amount=119.20, difference_amount=0,
+            unallocated_amount=0, deductions=[], references=[
+                frappe._dict(reference_doctype="Purchase Invoice", reference_name="PINV-1",
+                             allocated_amount=60.20),
+                frappe._dict(reference_doctype="Purchase Invoice", reference_name="PINV-2",
+                             allocated_amount=59.00),
+            ],
+        )
+        payment.name = "ACC-PAY-1"
+        transaction = MagicMock(
+            docstatus=1, company=connection.company, bank_account="BANK-ACCOUNT-1",
+            payment_entries=[],
+        )
+        transaction.get.side_effect = lambda key, default=None: {
+            automation._MOVEMENT_SOURCE_FIELD: "EBICS-1"
+        }.get(key, default)
+
+        def save_transaction(**kwargs):
+            transaction.status = "Reconciled"
+            transaction.unallocated_amount = 0
+            transaction.payment_entries = [frappe._dict(
+                payment_document="Payment Entry", payment_entry=payment.name,
+                allocated_amount=119.20)]
+
+        transaction.save.side_effect = save_transaction
+
+        def get_doc(doctype, name, **kwargs):
+            return payment if doctype == "Payment Entry" else transaction
+
+        with (patch.object(automation, "_strict_invoice_candidates", return_value=(
+                  candidate, "Purchase Invoice", invoices, Decimal("119.20"))),
+              patch.object(automation, "_has_competing_submitted_payment", return_value=False),
+              patch.object(automation, "_exact_payment_exchange_rates",
+                           return_value=(Decimal("1"), Decimal("1"))),
+              patch.object(automation.frappe, "db", MagicMock()) as db,
+              patch.object(automation.frappe, "get_doc", side_effect=get_doc),
+              patch.object(automation, "_statement_bank_account", return_value="BANK-ACCOUNT-1"),
+              patch.object(automation, "_movement_shape_matches", return_value=True),
+              patch("erpnextswiss.erpnextswiss.page.bank_wizard.bank_wizard.get_default_accounts",
+                    return_value={"payable_account": "AP"}),
+              patch("erpnextswiss.erpnextswiss.page.bank_wizard.bank_wizard.make_payment_entry",
+                    return_value={"payment_entry": payment.name}) as make_payment):
+            db.exists.return_value = False
+            self.assertTrue(automation._book_exact_match(
+                connection, statement, entry, "EBICS-1", "ACC-BTN-1"))
+        db.exists.assert_called_once()
+        payment.submit.assert_called_once_with()
+        transaction.add_payment_entries.assert_called_once()
+        transaction.save.assert_called_once_with(ignore_permissions=True)
+        self.assertEqual(
+            make_payment.call_args.kwargs["payment_terms"], "{'PINV-1': 'Net 30'}")
+        self.assertEqual(make_payment.call_args.kwargs["source_exchange_rate"], 1.0)
+        self.assertEqual(make_payment.call_args.kwargs["target_exchange_rate"], 1.0)
+
+    def test_inferred_match_never_books_without_verified_native_bank_transaction(self):
+        statement, entry = self._unreferenced_purchase_candidate(119.20)
+        candidate = dict(entry["candidates"][0], invoice_match_basis="unique_open_amount_set")
+        invoice = self._unreferenced_purchase_invoices()[0]
+        with (patch.object(automation, "_strict_invoice_candidates", return_value=(
+                  candidate, "Purchase Invoice", [invoice], Decimal("119.20"))),
+              patch.object(automation.frappe, "db", MagicMock()) as db):
+            self.assertFalse(automation._book_exact_match(
+                frappe._dict(company="KT Wärmesysteme AG"), statement, entry, "EBICS-1", None))
+        db.exists.assert_not_called()
+
     def test_auto_booking_never_submits_a_difference(self):
         statement, entry = self._candidate()
         statement["account"] = "AKB bank account"
@@ -144,6 +593,8 @@ class TestEbicsAutomation(TestCase):
                                            allocated_amount=100)]
         with (patch.object(automation.frappe, "get_doc", side_effect=[invoice, payment]),
               patch.object(automation.frappe.db, "exists", return_value=False),
+              patch.object(automation, "_exact_payment_exchange_rates",
+                           return_value=(Decimal("1"), Decimal("1"))),
               patch("erpnextswiss.erpnextswiss.page.bank_wizard.bank_wizard.get_default_accounts",
                     return_value={"receivable_account": "AR"}),
               patch("erpnextswiss.erpnextswiss.page.bank_wizard.bank_wizard.make_payment_entry",
@@ -171,6 +622,8 @@ class TestEbicsAutomation(TestCase):
                                            allocated_amount=100)]
         with (patch.object(automation.frappe, "get_doc", side_effect=[invoice, payment]),
               patch.object(automation.frappe.db, "exists", return_value=False),
+              patch.object(automation, "_exact_payment_exchange_rates",
+                           return_value=(Decimal("1"), Decimal("1"))),
               patch.object(automation.frappe.db, "commit") as commit,
               patch("erpnextswiss.erpnextswiss.page.bank_wizard.bank_wizard.get_default_accounts",
                     return_value={"receivable_account": "AR"}),
@@ -204,6 +657,8 @@ class TestEbicsAutomation(TestCase):
         ]
         with (patch.object(automation.frappe, "get_doc", side_effect=[*invoices, payment]),
               patch.object(automation.frappe.db, "exists", return_value=False),
+              patch.object(automation, "_exact_payment_exchange_rates",
+                           return_value=(Decimal("1"), Decimal("1"))),
               patch.object(automation.frappe.db, "commit") as commit,
               patch("erpnextswiss.erpnextswiss.page.bank_wizard.bank_wizard.get_default_accounts",
                     return_value={"payable_account": "AP"}),
@@ -1149,6 +1604,7 @@ class TestEbicsAutomation(TestCase):
                 automation._process_download(MagicMock(), record)
             replay = automation._process_download(MagicMock(), record)
         self.assertEqual([call[0] for call in calls.mock_calls], ["book", "count", "commit", "finalize", "finalize"])
+        self.assertEqual(calls.book.call_args.args[3:], ("EBICS-1", "ACC-BTN-1"))
         calls.count.assert_called_once_with("EBICS Download", "EBICS-1", "booked_count", 3, update_modified=False)
         self.assertEqual(record.booked_count, 3)
         self.assertEqual(replay, {"booked": 0, "review": 0})
@@ -1248,4 +1704,47 @@ class TestEbicsAutomation(TestCase):
                          company="KT Wärmesysteme AG", supplier="Kronoterm d.o.o.",
                          outstanding_amount=second, currency="EUR", bill_no="26-395-000094",
                          esr_reference=None, esr_reference_number=None, reference_number_full=None),
+        ]
+
+    @staticmethod
+    def _unreferenced_purchase_candidate(amount):
+        candidate = {
+            "amount": amount,
+            "matched_amount": 0.0,
+            "currency": "CHF",
+            "credit_debit": "DBIT",
+            "date": "2026-12-02",
+            "unique_reference": "BANK-REF-3",
+            "invoice_matches": None,
+            "party_match": "SUP-1",
+            "party_name": "Supplier AG",
+            "transaction_reference": "opaque-bank-reference",
+            "expense_matches": None,
+        }
+        statement = {"balance_check": "matched", "currency": "CHF"}
+        entry = {
+            "issues": [],
+            "detail_count": 1,
+            "candidates": [candidate],
+            "amount": str(amount),
+            "credit_debit": "DBIT",
+            "booking_date": "2026-12-02",
+            "reference": "BANK-REF-3",
+            "entry_reference": None,
+        }
+        return statement, entry
+
+    @staticmethod
+    def _unreferenced_purchase_invoices():
+        return [
+            frappe._dict(name="PINV-1", docstatus=1, company="KT Wärmesysteme AG",
+                         supplier="SUP-1", outstanding_amount=60.20, currency="CHF",
+                         posting_date="2026-12-01", is_return=0,
+                         bill_no="INV-1", esr_reference=None,
+                         esr_reference_number=None, reference_number_full=None),
+            frappe._dict(name="PINV-2", docstatus=1, company="KT Wärmesysteme AG",
+                         supplier="SUP-1", outstanding_amount=59.00, currency="CHF",
+                         posting_date="2026-12-02", is_return=0,
+                         bill_no="INV-2", esr_reference=None,
+                         esr_reference_number=None, reference_number_full=None),
         ]

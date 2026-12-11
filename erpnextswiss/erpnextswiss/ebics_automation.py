@@ -4,7 +4,7 @@ The old statement importer acknowledges before persistence and may submit a
 Payment Entry while downloading. This module never calls that importer.
 """
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from hashlib import sha256
 from io import BytesIO
@@ -26,6 +26,7 @@ STATEMENT_PROFILES = {"04": "camt.053.001.04", "08": PROFILE}
 MOVEMENT_PROFILES = set(STATEMENT_PROFILES.values()) | {"camt.054.001.08"}
 MAX_DOWNLOADS_PER_RUN = 14
 MAX_ARCHIVED_DOWNLOADS = 10000
+MAX_UNREFERENCED_OPEN_INVOICES = 20
 _TRANSACTION_ID = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
 _RECEIPT_NAME = re.compile(r"statement-[0-9]{3}\.xml\Z")
 _MOVEMENT_ID_FIELD = "custom_ebics_movement_id"
@@ -762,8 +763,104 @@ def _verified_bank_references(entry):
     return references - {None, '', 'NOTPROVIDED'}
 
 
+def _exact_payment_term(invoice, outstanding):
+    """Return the only fully open allocated payment term, or fail closed."""
+    template = invoice.get("payment_terms_template")
+    if not template or not frappe.db.get_value(
+            "Payment Terms Template", template, "allocate_payment_based_on_payment_terms"):
+        return ""
+    terms = []
+    for row in invoice.get("payment_schedule") or []:
+        term_outstanding = _money(row.get("outstanding"))
+        if term_outstanding is not None and term_outstanding > 0:
+            terms.append((row.get("payment_term"), term_outstanding))
+    if (len(terms) != 1 or not terms[0][0]
+            or terms[0][1] != outstanding):
+        return None
+    return terms[0][0]
+
+
+def _unique_open_purchase_invoice_set(connection, statement, entry, candidate, amount):
+    """Infer one exact open-invoice set only behind the connection opt-in.
+
+    This is deliberately narrower than the interactive matcher. It accepts only
+    an exact supplier-name match, one currency, invoices posted no later than the
+    bank movement and exactly one mathematical combination of open amounts.
+    """
+    if (not connection.get("auto_reconcile_unreferenced_exact_matches")
+            or candidate.get("credit_debit") != "DBIT"
+            or candidate.get("invoice_matches")
+            or not _zero_money(candidate.get("matched_amount"))
+            or candidate.get("expense_matches")):
+        return None
+    party = candidate.get("party_match")
+    party_name = candidate.get("party_name")
+    booking_date = (entry.get("booking_date") or "")[:10]
+    if (not isinstance(party, str) or not party or not isinstance(party_name, str)
+            or not party_name.strip() or not booking_date):
+        return None
+    try:
+        date.fromisoformat(booking_date)
+    except ValueError:
+        return None
+
+    suppliers = frappe.get_all(
+        "Supplier",
+        filters={"supplier_name": party_name, "disabled": 0},
+        fields=["name", "supplier_name"],
+        limit_page_length=2,
+    )
+    if (len(suppliers) != 1 or suppliers[0].get("name") != party
+            or suppliers[0].get("supplier_name") != party_name):
+        return None
+
+    invoices = frappe.get_all(
+        "Purchase Invoice",
+        filters=[
+            ["docstatus", "=", 1],
+            ["company", "=", connection.company],
+            ["supplier", "=", party],
+            ["currency", "=", statement.get("currency")],
+            ["outstanding_amount", ">", 0],
+            ["posting_date", "<=", booking_date],
+        ],
+        fields=["name", "outstanding_amount", "is_return"],
+        order_by="posting_date asc, name asc",
+        limit_page_length=MAX_UNREFERENCED_OPEN_INVOICES + 1,
+    )
+    if not invoices or len(invoices) > MAX_UNREFERENCED_OPEN_INVOICES:
+        return None
+
+    target = int(amount * 100)
+    solutions = {0: [()]}
+    for invoice in invoices:
+        outstanding = _money(invoice.get("outstanding_amount"))
+        if invoice.get("is_return") or outstanding is None:
+            return None
+        cents = int(outstanding * 100)
+        if cents > target:
+            continue
+        previous = [(total, tuple(rows)) for total, rows in solutions.items()]
+        for total, combinations in previous:
+            new_total = total + cents
+            if new_total > target:
+                continue
+            bucket = solutions.setdefault(new_total, [])
+            if len(bucket) >= 2:
+                continue
+            for combination in combinations:
+                candidate_set = combination + (invoice["name"],)
+                if candidate_set not in bucket:
+                    bucket.append(candidate_set)
+                if len(bucket) >= 2:
+                    break
+
+    matches = solutions.get(target) or []
+    return list(matches[0]) if len(matches) == 1 else None
+
+
 def _strict_invoice_candidates(connection, statement, entry):
-    """Return fully referenced live invoices only when bank, matcher and ledger agree."""
+    """Return one proven live invoice set when bank, matcher and ledger agree."""
     if (statement["balance_check"] != "matched" or entry["issues"]
             or entry["detail_count"] > 1 or len(entry["candidates"]) != 1):
         return None
@@ -783,6 +880,17 @@ def _strict_invoice_candidates(connection, statement, entry):
     if direction not in ("CRDT", "DBIT") or candidate.get("expense_matches"):
         return None
     names = candidate.get("invoice_matches")
+    inferred = False
+    if not names:
+        names = _unique_open_purchase_invoice_set(connection, statement, entry, candidate, amount)
+        inferred = bool(names)
+        if inferred:
+            candidate = {
+                **candidate,
+                "invoice_matches": names,
+                "matched_amount": float(amount),
+                "invoice_match_basis": "unique_open_amount_set",
+            }
     if (not isinstance(names, list) or not 1 <= len(names) <= 20
             or any(not isinstance(name, str) or not name for name in names)
             or len(set(names)) != len(names)):
@@ -791,20 +899,36 @@ def _strict_invoice_candidates(connection, statement, entry):
     party_field = "customer" if direction == "CRDT" else "supplier"
     reference_text = candidate.get("transaction_reference") or ""
     invoices = []
+    payment_terms = {}
     outstanding_total = Decimal("0.00")
     for name in names:
-        invoice = frappe.get_doc(doctype, name)
+        invoice = (frappe.get_doc(doctype, name, for_update=True) if inferred
+                   else frappe.get_doc(doctype, name))
         outstanding = _money(invoice.outstanding_amount)
         if (invoice.docstatus != 1 or invoice.company != connection.company
                 or invoice.get(party_field) != candidate.get("party_match")
                 or invoice.currency != statement["currency"] or outstanding is None):
             return None
+        if inferred:
+            try:
+                invoice_posting_date = date.fromisoformat(str(invoice.get("posting_date"))[:10])
+                bank_booking_date = date.fromisoformat(candidate["date"])
+            except (TypeError, ValueError):
+                return None
+            if (invoice.get("is_return") or outstanding <= 0
+                    or invoice_posting_date > bank_booking_date):
+                return None
+        payment_term = _exact_payment_term(invoice, outstanding)
+        if payment_term is None:
+            return None
+        if payment_term:
+            payment_terms[invoice.name] = payment_term
         accepted = {str(invoice.name)}
         accepted.update(str(value) for value in (invoice.get("bill_no"), invoice.get("esr_reference"),
                                                  invoice.get("esr_reference_number"),
                                                  invoice.get("reference_number_full"))
                         if value and len(str(value)) >= 6)
-        if not any(_reference_mentions(value, reference_text) for value in accepted):
+        if not inferred and not any(_reference_mentions(value, reference_text) for value in accepted):
             return None
         outstanding_total += outstanding
         invoices.append(invoice)
@@ -817,6 +941,8 @@ def _strict_invoice_candidates(connection, statement, entry):
         # Multi-invoice payments never infer discounts, partial allocations or
         # rounding differences. The bank amount must equal the exact open sum.
         return None
+    if payment_terms:
+        candidate = {**candidate, "invoice_payment_terms": payment_terms}
     return candidate, doctype, invoices, amount
 
 
@@ -907,6 +1033,105 @@ def _cash_shape_matches(payment, amount, currency):
     return (all(_money(payment.get(key)) == amount for key in ('paid_amount', 'received_amount'))
             and all(payment.get(key) == currency
                     for key in ('paid_from_account_currency', 'paid_to_account_currency')))
+
+
+def _outgoing_bank_leg_matches(payment, amount, currency):
+    """Compare the bank leg only; the payable leg may use company currency."""
+    return (_money(payment.get("paid_amount")) == amount
+            and payment.get("paid_from_account_currency") == currency)
+
+
+def _has_competing_submitted_payment(connection, statement, candidate, amount):
+    """Fail closed when an unreferenced inference resembles an existing payment."""
+    booking = date.fromisoformat(candidate["date"])
+    rows = frappe.get_all(
+        "Payment Entry",
+        filters={
+            "company": connection.company,
+            "docstatus": 1,
+            "payment_type": "Pay",
+            "party_type": "Supplier",
+            "party": candidate["party_match"],
+            "paid_from": statement["account"],
+            "posting_date": (
+                "between",
+                [(booking - timedelta(days=3)).isoformat(), (booking + timedelta(days=3)).isoformat()],
+            ),
+        },
+        fields=[
+            "paid_amount", "received_amount", "paid_from_account_currency",
+            "paid_to_account_currency",
+        ],
+        limit_page_length=21,
+    )
+    return len(rows) >= 21 or any(
+        _outgoing_bank_leg_matches(row, amount, statement["currency"]) for row in rows
+    )
+
+
+def _exact_payment_exchange_rates(company, paid_from, paid_to, posting_date):
+    """Resolve both account rates without inventing a foreign-currency value."""
+    from erpnext.setup.utils import get_exchange_rate
+
+    company_currency = frappe.get_cached_value("Company", company, "default_currency")
+    source_currency = frappe.get_cached_value("Account", paid_from, "account_currency")
+    target_currency = frappe.get_cached_value("Account", paid_to, "account_currency")
+    if not company_currency or not source_currency or not target_currency:
+        return None
+
+    def rate(account_currency):
+        if account_currency == company_currency:
+            return Decimal("1")
+        try:
+            value = Decimal(str(get_exchange_rate(
+                from_currency=account_currency,
+                to_currency=company_currency,
+                transaction_date=posting_date,
+            )))
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+        return value if value.is_finite() and value > 0 else None
+
+    source_rate = rate(source_currency)
+    target_rate = rate(target_currency)
+    return ((source_rate, target_rate)
+            if source_rate is not None and target_rate is not None else None)
+
+
+def _apply_native_exchange_difference(payment, company, *, foreign_currency):
+    """Use only ERPNext's configured exchange account, without committing."""
+    try:
+        difference = Decimal(str(payment.difference_amount or 0))
+    except (InvalidOperation, TypeError, ValueError):
+        raise BankFileError("Payment exchange difference is invalid")
+    if not difference.is_finite():
+        raise BankFileError("Payment exchange difference is invalid")
+    if difference == 0:
+        return None
+    if not foreign_currency or payment.deductions:
+        raise BankFileError("Automatic payment has an unsupported difference")
+    account = frappe.get_cached_value("Company", company, "exchange_gain_loss_account")
+    cost_center = frappe.get_cached_value("Company", company, "round_off_cost_center")
+    if not account or not cost_center:
+        raise BankFileError("Automatic exchange difference account is unavailable")
+    account_state = frappe.get_cached_value(
+        "Account", account, ["company", "is_group", "disabled"], as_dict=True)
+    if (not account_state or account_state.get("company") != company
+            or account_state.get("is_group") or account_state.get("disabled")):
+        raise BankFileError("Automatic exchange difference account is unavailable")
+    payment.append("deductions", {
+        "account": account,
+        "cost_center": cost_center,
+        "amount": float(difference),
+    })
+    payment.save(ignore_permissions=True)
+    if Decimal(str(payment.difference_amount or 0)) != 0:
+        raise BankFileError("Native exchange difference did not balance the payment")
+    return {
+        "account": account,
+        "cost_center": cost_center,
+        "amount": difference,
+    }
 
 
 def _invoice_reference_matches(invoice, text):
@@ -1009,27 +1234,68 @@ def _already_booked_entry(connection, statement, entry):
     return _cross_export_payment_matches(connection, statement, entry, amount, incoming)
 
 
-def _book_exact_match(connection, statement, entry, download_name):
+def _link_payment_to_bank_transaction(
+        connection, statement, entry, download_name, bank_transaction_name, payment, amount):
+    """Atomically link the new payment to the verified native bank movement."""
+    transaction = frappe.get_doc("Bank Transaction", bank_transaction_name, for_update=True)
+    expected_bank_account = _statement_bank_account(connection, statement, current=True)
+    if (transaction.docstatus != 1
+            or transaction.company != connection.company
+            or transaction.bank_account != expected_bank_account
+            or transaction.get(_MOVEMENT_SOURCE_FIELD) != download_name
+            or not _movement_shape_matches(
+                transaction, expected_bank_account, statement, entry, company=connection.company)
+            or transaction.payment_entries):
+        raise BankFileError("Bank Transaction is not an untouched verified EBICS movement")
+    transaction.add_payment_entries(
+        [{"payment_doctype": "Payment Entry", "payment_name": payment.name}],
+        is_new_voucher=True,
+    )
+    transaction.save(ignore_permissions=True)
+    linked = [row for row in transaction.payment_entries
+              if row.payment_document == "Payment Entry" and row.payment_entry == payment.name]
+    if (transaction.status != "Reconciled"
+            or Decimal(str(transaction.unallocated_amount or 0)) != Decimal("0.00")
+            or len(linked) != 1 or _money(linked[0].allocated_amount) != amount):
+        raise BankFileError("Automatic Bank Transaction reconciliation is incomplete")
+
+
+def _book_exact_match(connection, statement, entry, download_name, bank_transaction_name=None):
     """Submit an exact payment inside the caller's receipt transaction."""
     matched = _strict_invoice_candidates(connection, statement, entry)
     if matched is None:
         return False
     candidate, doctype, invoices, amount = matched
     reference = candidate["unique_reference"]
+    inferred = candidate.get("invoice_match_basis") == "unique_open_amount_set"
+    if inferred and not bank_transaction_name:
+        return False
     if frappe.db.exists("Payment Entry", {"company": connection.company, "reference_no": reference,
                                            "docstatus": ("<", 2)}):
+        return False
+    if inferred and _has_competing_submitted_payment(connection, statement, candidate, amount):
         return False
 
     from erpnextswiss.erpnextswiss.page.bank_wizard.bank_wizard import get_default_accounts, make_payment_entry
 
     defaults = get_default_accounts(company=connection.company)
     incoming = candidate["credit_debit"] == "CRDT"
+    paid_from = defaults.get("receivable_account") if incoming else statement["account"]
+    paid_to = statement["account"] if incoming else defaults.get("payable_account")
+    exchange_rates = _exact_payment_exchange_rates(
+        connection.company, paid_from, paid_to, candidate["date"])
+    if exchange_rates is None:
+        return False
+    source_exchange_rate, target_exchange_rate = exchange_rates
     payload = {
         "amount": float(amount), "date": candidate["date"], "reference_no": reference,
-        "paid_from": defaults.get("receivable_account") if incoming else statement["account"],
-        "paid_to": statement["account"] if incoming else defaults.get("payable_account"),
+        "paid_from": paid_from,
+        "paid_to": paid_to,
         "type": "Receive" if incoming else "Pay", "party_type": "Customer" if incoming else "Supplier",
         "party": candidate["party_match"], "references": repr([invoice.name for invoice in invoices]),
+        "payment_terms": repr(candidate.get("invoice_payment_terms") or {}),
+        "source_exchange_rate": float(source_exchange_rate),
+        "target_exchange_rate": float(target_exchange_rate),
         "remarks": "EBICS {0}; {1}".format(download_name, candidate.get("transaction_reference") or ""),
         "auto_submit": False, "party_iban": candidate.get("party_iban"),
         "company": connection.company,
@@ -1041,6 +1307,13 @@ def _book_exact_match(connection, statement, entry, download_name):
     else:
         result = make_payment_entry(**payload)
         payment = frappe.get_doc("Payment Entry", result["payment_entry"])
+    exchange_adjustment = None
+    if not discount:
+        exchange_adjustment = _apply_native_exchange_difference(
+            payment,
+            connection.company,
+            foreign_currency=(source_exchange_rate != 1 or target_exchange_rate != 1),
+        )
     references = payment.references or []
     expected_allocations = {
         invoice.name: _money(invoice.outstanding_amount)
@@ -1057,12 +1330,21 @@ def _book_exact_match(connection, statement, entry, download_name):
             or _money(payment.received_amount) != amount
             or Decimal(str(payment.difference_amount or 0)) != 0
             or Decimal(str(payment.unallocated_amount or 0)) != 0
-            or (not discount and payment.deductions) or len(references) != len(invoices)
+            or (not discount and not exchange_adjustment and payment.deductions)
+            or (exchange_adjustment and (
+                len(payment.deductions) != 1
+                or payment.deductions[0].account != exchange_adjustment["account"]
+                or payment.deductions[0].cost_center != exchange_adjustment["cost_center"]
+                or Decimal(str(payment.deductions[0].amount)) != exchange_adjustment["amount"]))
+            or len(references) != len(invoices)
             or (discount and sum(Decimal(str(d.amount)) for d in payment.deductions) != discount)
             or len(actual_allocations) != len(invoices)
             or actual_allocations != expected_allocations):
         raise BankFileError("Candidate payment differs from the confirmed bank and invoice amount")
     payment.submit()
+    if bank_transaction_name:
+        _link_payment_to_bank_transaction(
+            connection, statement, entry, download_name, bank_transaction_name, payment, amount)
     return True
 
 
@@ -1114,7 +1396,8 @@ def _process_confirmed_download(connection, record):
             savepoint = "ebics_entry_booking"
             frappe.db.savepoint(savepoint)
             try:
-                if _book_exact_match(connection, statement, entry, record.name):
+                if _book_exact_match(
+                        connection, statement, entry, record.name, movement.get("bank_transaction")):
                     # A resumed download skips posted payments, so their count must
                     # already be durable even if finalizing the receipt is interrupted.
                     booked_count = int(record.booked_count or 0) + 1

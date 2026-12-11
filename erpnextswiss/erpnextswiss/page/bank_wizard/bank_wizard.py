@@ -875,11 +875,20 @@ def read_camt_transactions(transaction_entries, account, settings, debug=False, 
 @frappe.whitelist(methods=["POST"])
 def make_payment_entry(amount, date, reference_no, paid_from=None, paid_to=None, type="Receive",
     party=None, party_type=None, references=None, remarks=None, auto_submit=False, exchange_rate=1,
-    party_iban=None, company=None, pattern=None):
+    party_iban=None, company=None, pattern=None, payment_terms=None,
+    source_exchange_rate=None, target_exchange_rate=None):
     frappe.only_for(("Accounts User", "Accounts Manager", "System Manager"))
     # assert list
     if references:
         references = ast.literal_eval(references)
+    if payment_terms:
+        payment_terms = ast.literal_eval(payment_terms)
+        if (not isinstance(payment_terms, dict)
+                or any(not isinstance(name, str) or not isinstance(term, str)
+                       for name, term in payment_terms.items())):
+            frappe.throw(_("Payment term mapping is invalid"))
+    else:
+        payment_terms = {}
     if str(auto_submit) == "1":
         auto_submit = True
     reference_type = "Sales Invoice"
@@ -890,14 +899,17 @@ def make_payment_entry(amount, date, reference_no, paid_from=None, paid_to=None,
         elif paid_to:
             company = frappe.get_value("Account", paid_to, "company")
     # prepare to verify exchange rates
-    company_currency = frappe.get_value("Company", company, "default_currency")
-    if type == "Receive":
-        account_currency = frappe.get_value("Account", paid_to, "account_currency")
-    else:
-        account_currency = frappe.get_value("Account", paid_from, "account_currency")
-    if account_currency != company_currency and exchange_rate == 1:
-        # re-evaluate exchange rate
-        exchange_rate = get_exchange_rate(from_currency=account_currency, to_currency=company_currency, transaction_date=date)
+    if source_exchange_rate is None or target_exchange_rate is None:
+        company_currency = frappe.get_value("Company", company, "default_currency")
+        if type == "Receive":
+            account_currency = frappe.get_value("Account", paid_to, "account_currency")
+        else:
+            account_currency = frappe.get_value("Account", paid_from, "account_currency")
+        if account_currency != company_currency and exchange_rate == 1:
+            # re-evaluate exchange rate
+            exchange_rate = get_exchange_rate(from_currency=account_currency, to_currency=company_currency, transaction_date=date)
+        source_exchange_rate = exchange_rate
+        target_exchange_rate = exchange_rate
     if type == "Receive":
         # receive
         payment_entry = frappe.get_doc({
@@ -915,8 +927,8 @@ def make_payment_entry(amount, date, reference_no, paid_from=None, paid_to=None,
             'camt_amount': float(amount),
             'bank_account_no': party_iban,
             'company': company,
-            'source_exchange_rate': exchange_rate,
-            'target_exchange_rate': exchange_rate
+            'source_exchange_rate': source_exchange_rate,
+            'target_exchange_rate': target_exchange_rate
         })
     elif type == "Pay":
         # pay
@@ -935,8 +947,8 @@ def make_payment_entry(amount, date, reference_no, paid_from=None, paid_to=None,
             'camt_amount': float(amount),
             'bank_account_no': party_iban,
             'company': company,
-            'source_exchange_rate': exchange_rate,
-            'target_exchange_rate': exchange_rate
+            'source_exchange_rate': source_exchange_rate,
+            'target_exchange_rate': target_exchange_rate
         })
         if party_type == "Employee":
             reference_type = "Expense Claim"
@@ -958,8 +970,8 @@ def make_payment_entry(amount, date, reference_no, paid_from=None, paid_to=None,
             'camt_amount': float(amount),
             'bank_account_no': party_iban,
             'company': company,
-            'source_exchange_rate': exchange_rate,
-            'target_exchange_rate': exchange_rate
+            'source_exchange_rate': source_exchange_rate,
+            'target_exchange_rate': target_exchange_rate
         })
     if party_type == "Employee":
         payment_entry.paid_to = get_payable_account(company, employee=True)['account'] or paid_to         # note: at creation, this is ignored
@@ -967,7 +979,12 @@ def make_payment_entry(amount, date, reference_no, paid_from=None, paid_to=None,
     # add references after insert (otherwise they are overwritten)
     if references:
         for reference in references:
-            create_reference(new_entry.name, reference, reference_type)
+            create_reference(
+                new_entry.name,
+                reference,
+                reference_type,
+                payment_term=payment_terms.get(reference),
+            )
     # pattern matching
     if pattern:
         pattern_entry = frappe.get_doc("Payment Entry", new_entry.name) # include changes from reference
@@ -1003,7 +1020,7 @@ def make_payment_entry(amount, date, reference_no, paid_from=None, paid_to=None,
     return {'link': get_url_to_form("Payment Entry", new_entry.name), 'payment_entry': new_entry.name}
 
 # creates the reference record in a payment entry
-def create_reference(payment_entry, invoice_reference, invoice_type="Sales Invoice"):
+def create_reference(payment_entry, invoice_reference, invoice_type="Sales Invoice", payment_term=None):
     # create a new payment entry reference
     reference_entry = frappe.get_doc({"doctype": "Payment Entry Reference"})
     reference_entry.parent = payment_entry
@@ -1011,6 +1028,8 @@ def create_reference(payment_entry, invoice_reference, invoice_type="Sales Invoi
     reference_entry.parenttype = "Payment Entry"
     reference_entry.reference_doctype = invoice_type
     reference_entry.reference_name = invoice_reference
+    if payment_term:
+        reference_entry.payment_term = payment_term
     if "Invoice" in invoice_type:
         reference_entry.total_amount = frappe.get_value(invoice_type, invoice_reference, "base_grand_total")
         reference_entry.outstanding_amount = frappe.get_value(invoice_type, invoice_reference, "outstanding_amount")

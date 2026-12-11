@@ -24,6 +24,7 @@
   "synced_until",
   "col_sync",
   "enable_sync",
+  "auto_reconcile_unreferenced_exact_matches",
   "sec_states",
   "ini_sent",
   "hia_sent",
@@ -142,6 +143,14 @@
    "fieldname": "enable_sync",
    "fieldtype": "Check",
    "label": "Enable Sync"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.enable_sync",
+   "description": "Standardmässig automatisch buchen und mit der nativen Banktransaktion abgleichen, aber nur wenn Lieferant, Währung, Buchungsdatum und genau eine Kombination offener Rechnungsbeträge eindeutig übereinstimmen. Mehrdeutige, teilweise, künftige oder bereits anderweitig bezahlte Fälle bleiben zur Prüfung offen.",
+   "fieldname": "auto_reconcile_unreferenced_exact_matches",
+   "fieldtype": "Check",
+   "label": "Eindeutige Zahlungen ohne Rechnungsreferenz automatisch abgleichen"
   },
   {
    "default": "H004",
