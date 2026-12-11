@@ -1,41 +1,47 @@
-frappe.listview_settings['Purchase Invoice'] = {
-    add_fields: ["supplier", "supplier_name", "base_grand_total", "outstanding_amount", "due_date", "company",
-        "currency", "is_return", "release_date", "on_hold", "is_proposed",
-        "current_payment_proposal", "payment_proposal_status"],
-    get_indicator: function(doc) {
-        if (doc.payment_proposal_status && doc.docstatus==1) {
-            const colors = {
-                "Draft proposal": "blue",
-                "Submitted - not sent": "orange",
-                "Sending to bank": "orange",
-                "Transmitted to bank": "green",
-                "Awaiting bank VEU": "blue",
-                "Awaiting bank outcome": "blue",
-                "Transmission uncertain": "red",
-                "Multiple active proposals": "red"
-            };
-            return [__(doc.payment_proposal_status), colors[doc.payment_proposal_status] || "gray",
-                `payment_proposal_status,=,${doc.payment_proposal_status}`];
-        } else if (doc.is_proposed && flt(doc.outstanding_amount)!=0 && doc.docstatus==1) {
-            return [__("Payment proposal status needs refresh"), "orange", `is_proposed,=,1`];
-        } else {
-            if(flt(doc.outstanding_amount) < 0 && doc.docstatus == 1) {
-                return [__("Debit Note Issued"), "darkgrey", "outstanding_amount,<,0"]
-            } else if(flt(doc.outstanding_amount) > 0 && doc.docstatus==1) {
-                if(cint(doc.on_hold) && !doc.release_date) {
-                    return [__("On Hold"), "darkgrey"];
-                } else if(cint(doc.on_hold) && doc.release_date && frappe.datetime.get_diff(doc.release_date, frappe.datetime.nowdate()) > 0) {
-                    return [__("Temporarily on Hold"), "darkgrey"];
-                } else if(frappe.datetime.get_diff(doc.due_date) < 0) {
-                    return [__("Overdue"), "red", "outstanding_amount,>,0|due_date,<,Today"];
-                } else {
-                    return [__("Unpaid"), "orange", "outstanding_amount,>,0|due,>=,Today"];
-                }
-            } else if(cint(doc.is_return)) {
-                return [__("Return"), "darkgrey", "is_return,=,Yes"];
-            } else if(flt(doc.outstanding_amount)==0 && doc.docstatus==1) {
-                return [__("Paid"), "green", "outstanding_amount,=,0"];
+(() => {
+    const doctype = "Purchase Invoice";
+    const nativeSettings = frappe.listview_settings[doctype] || {};
+    const nativeIndicator = nativeSettings.get_indicator;
+    const projectionFields = ["is_proposed", "current_payment_proposal", "payment_proposal_status"];
+
+    function fallbackAccountingIndicator(doc) {
+        if (doc.status === "Debit Note Issued") {
+            return [__(doc.status), "gray", `status,=,${doc.status}`];
+        }
+
+        if (flt(doc.outstanding_amount) > 0 && cint(doc.docstatus) === 1 && cint(doc.on_hold)) {
+            if (!doc.release_date) {
+                return [__("On Hold"), "darkgrey"];
+            }
+            if (frappe.datetime.get_diff(doc.release_date, frappe.datetime.nowdate()) > 0) {
+                return [__("Temporarily on Hold"), "darkgrey"];
             }
         }
+
+        const statusColors = {
+            "Unpaid": "orange",
+            "Paid": "green",
+            "Return": "gray",
+            "Overdue": "red",
+            "Partly Paid": "yellow",
+            "Internal Transfer": "darkgrey"
+        };
+
+        if (statusColors[doc.status]) {
+            return [__(doc.status), statusColors[doc.status], `status,=,${doc.status}`];
+        }
     }
-};
+
+    frappe.listview_settings[doctype] = {
+        ...nativeSettings,
+        add_fields: [...new Set([...(nativeSettings.add_fields || []), ...projectionFields])],
+        get_indicator(doc) {
+            // The native ERPNext invoice status is the accounting truth. Payment
+            // proposal and EBICS states stay in separate columns and filters.
+            if (typeof nativeIndicator === "function") {
+                return nativeIndicator.call(this, doc);
+            }
+            return fallbackAccountingIndicator(doc);
+        }
+    };
+})();

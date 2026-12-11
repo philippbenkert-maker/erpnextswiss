@@ -1,3 +1,4 @@
+import csv
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
@@ -115,10 +116,41 @@ class PurchaseInvoiceClientContractTests(unittest.TestCase):
         list_source = (ROOT / "erpnextswiss/public/js/purchase_invoice_list.js").read_text(encoding="utf-8")
         form_source = (ROOT / "erpnextswiss/public/js/purchase_invoice.js").read_text(encoding="utf-8")
         self.assertIn('"current_payment_proposal", "payment_proposal_status"', list_source)
-        self.assertIn("doc.payment_proposal_status", list_source)
+        self.assertIn("const nativeIndicator = nativeSettings.get_indicator", list_source)
+        self.assertIn("return nativeIndicator.call(this, doc)", list_source)
+        self.assertNotIn('return [__(doc.payment_proposal_status)', list_source)
         self.assertIn("frm.doc.current_payment_proposal", form_source)
         self.assertNotIn("This document has been transmitted to the bank for payment", form_source)
         self.assertIn("Payment proposal status needs refresh", form_source)
+
+    def test_payment_process_labels_and_values_have_context_free_german_translations(self):
+        translation_path = ROOT / "erpnextswiss/translations/de.csv"
+        with translation_path.open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.reader(handle))
+        context_free_rows = [row for row in rows if len(row) == 2]
+        expected = {
+            "Draft proposal": "Entwurf",
+            "Submitted - not sent": "Freigegeben – noch nicht gesendet",
+            "Sending to bank": "Übermittlung läuft",
+            "Transmitted to bank": "An Bank übermittelt",
+            "Awaiting bank VEU": "VEU-Freigabe ausstehend",
+            "Awaiting bank outcome": "Bankbestätigung ausstehend",
+            "Transmission uncertain": "Übermittlungsstatus unklar – Bank prüfen",
+            "Multiple active proposals": "Mehrere aktive Zahlungsvorschläge – prüfen",
+            "Payment proposal status needs refresh": "Status des Zahlungsvorschlags muss aktualisiert werden",
+        }
+        for source, translated in expected.items():
+            with self.subTest(source=source):
+                matches = [row[1] for row in context_free_rows if row[0] == source]
+                self.assertEqual(matches, [translated])
+
+        purchase_invoice_context = {
+            row[0]: row[1]
+            for row in rows
+            if len(row) == 3 and row[2] == "DocType: Purchase Invoice"
+        }
+        self.assertEqual(purchase_invoice_context["Payment Proposal"], "Zahlungsvorschlag")
+        self.assertEqual(purchase_invoice_context["Payment Proposal Status"], "Zahlungsprozess")
 
     def test_transmitted_or_attempted_proposal_cannot_be_cancelled_and_reoffered(self):
         transmitted = NS(get=lambda field: "Transmitted" if field == "ebics_transfer_status" else None)

@@ -1183,14 +1183,25 @@ Reduction of taxable base,Minderung der Steuerbasis
 Posted input tax including corrections,Gebuchte Vorsteuer einschliesslich Korrekturen
 Acquisition taxable base from dedicated tax account,Bezugsteuerbasis aus separatem Steuerkonto
 "Other funds, excluded from turnover 200","Übrige Mittelflüsse, nicht in Umsatz 200 enthalten"
+Draft proposal,Entwurf
+Submitted - not sent,Freigegeben – noch nicht gesendet
+Sending to bank,Übermittlung läuft
+Transmitted to bank,An Bank übermittelt
+Awaiting bank VEU,VEU-Freigabe ausstehend
+Awaiting bank outcome,Bankbestätigung ausstehend
+Transmission uncertain,Übermittlungsstatus unklar – Bank prüfen
+Multiple active proposals,Mehrere aktive Zahlungsvorschläge – prüfen
+Payment proposal status needs refresh,Status des Zahlungsvorschlags muss aktualisiert werden
 Payment Proposal,Zahlungsvorschlag,DocType: Purchase Invoice
-Payment Proposal Status,Zahlungsvorschlagsstatus,DocType: Purchase Invoice
-Draft proposal,Entwurf im Zahlungsvorschlag,DocType: Purchase Invoice
-Submitted - not sent,Freigegeben - nicht an Bank übermittelt,DocType: Purchase Invoice
-Sending to bank,Übermittlung an Bank läuft,DocType: Purchase Invoice
-Transmitted to bank,An Bank übermittelt – Bankbestätigung ausstehend,DocType: Purchase Invoice
-Awaiting bank VEU,An Bank übermittelt – VEU-Freigabe ausstehend,DocType: Purchase Invoice
-Awaiting bank outcome,An Bank übermittelt – Bankbestätigung ausstehend,DocType: Purchase Invoice
-Transmission uncertain,Übermittlung unklar – vor erneutem Senden Bank prüfen,DocType: Purchase Invoice
+Payment Proposal Status,Zahlungsprozess,DocType: Purchase Invoice
+Active payment proposal selected deterministically from proposal and bank-transfer state.,Aktiver Zahlungsvorschlag – eindeutig aus Zahlungs- und Bankstatus ermittelt.,DocType: Purchase Invoice
+"Draft, approval and EBICS transmission state of the active payment proposal.","Entwurf, Freigabe und EBICS-Übermittlung des aktiven Zahlungsvorschlags.",DocType: Purchase Invoice
+Draft proposal,Entwurf,DocType: Purchase Invoice
+Submitted - not sent,Freigegeben – noch nicht gesendet,DocType: Purchase Invoice
+Sending to bank,Übermittlung läuft,DocType: Purchase Invoice
+Transmitted to bank,An Bank übermittelt,DocType: Purchase Invoice
+Awaiting bank VEU,VEU-Freigabe ausstehend,DocType: Purchase Invoice
+Awaiting bank outcome,Bankbestätigung ausstehend,DocType: Purchase Invoice
+Transmission uncertain,Übermittlungsstatus unklar – Bank prüfen,DocType: Purchase Invoice
 Multiple active proposals,Mehrere aktive Zahlungsvorschläge – prüfen,DocType: Purchase Invoice
-Payment proposal status needs refresh,Zahlungsvorschlagsstatus muss aktualisiert werden,DocType: Purchase Invoice
+Payment proposal status needs refresh,Status des Zahlungsvorschlags muss aktualisiert werden,DocType: Purchase Invoice
