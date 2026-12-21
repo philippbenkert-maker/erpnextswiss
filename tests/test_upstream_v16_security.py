@@ -99,6 +99,98 @@ class TestLinkedDocuments(unittest.TestCase):
         self.assertEqual(frappe.db.sql.call_args.kwargs, {"pluck": True})
 
 
+class TestQrSupplierLookup(unittest.TestCase):
+    def setUp(self):
+        self.frappe = fake_frappe()
+        self.frappe.get_all = Mock(return_value=[])
+        self.frappe.get_value = Mock(return_value="Switzerland")
+        self.frappe.get_cached_value = Mock(return_value="Synthetic invoice item")
+        tax = Mock()
+        tax.get.return_value = []
+        tax.taxes = []
+        self.frappe.get_doc.return_value = tax
+        utils = ModuleType("frappe.utils")
+        utils.flt = float
+        pillow = ModuleType("PIL")
+        pillow.Image = Mock()
+        self.module = load_app_module(
+            "erpnextswiss/zugferd/qr_reader.py",
+            self.frappe,
+            {
+                "frappe.utils": utils,
+                "fitz": ModuleType("fitz"),
+                "PIL": pillow,
+                "cv2": ModuleType("cv2"),
+                "numpy": ModuleType("numpy"),
+            },
+        )
+        self.module.find_tax_from_supplier = Mock(return_value="NO-VAT")
+        self.module.find_item_from_supplier = Mock(return_value="TEST-ITEM")
+
+    def assert_iban_query(self, call, column, iban):
+        sql, values = call.args
+        self.assertIn(f"REPLACE(`{column}`", sql)
+        self.assertIn("= %s", sql)
+        self.assertNotIn(iban, sql)
+        self.assertEqual(values, (iban,))
+        self.assertEqual(call.kwargs, {"as_dict": True})
+
+    def swiss_qr(self, iban):
+        lines = [""] * 32
+        for position, value in {
+            0: "SPC", 3: iban, 5: "Synthetic Swiss Supplier", 7: "8000 Zurich",
+            8: "8000", 9: "Zurich", 10: "CH", 18: "120.00", 19: "CHF", 28: "TestReference",
+        }.items():
+            lines[position] = value
+        return "\n".join(lines)
+
+    def test_swiss_supplier_iban_takes_priority_with_bound_value(self):
+        iban = "CH9300762011623852957"
+        self.frappe.db.sql.return_value = [{"name": "SUPPLIER-IBAN", "tax_id": "TEST-ID"}]
+
+        invoice = self.module.get_content_from_qr(
+            [self.swiss_qr(iban)], "NO-VAT", "TEST-ITEM", "Test Company"
+        )
+
+        self.assertEqual(invoice["supplier"], "SUPPLIER-IBAN")
+        self.assertEqual(invoice["supplier_taxid"], "TEST-ID")
+        self.assertEqual(invoice["grand_total"], 120.0)
+        self.frappe.db.sql.assert_called_once()
+        self.assert_iban_query(self.frappe.db.sql.call_args, "iban", iban)
+
+    def test_swiss_qr_iban_fallback_preserves_query_order(self):
+        iban = "CH4431999123000889012"
+        self.frappe.db.sql.side_effect = [[], [{"name": "SUPPLIER-QR-IBAN", "tax_id": "TEST-QR-ID"}]]
+
+        invoice = self.module.get_content_from_qr(
+            [self.swiss_qr(iban)], "NO-VAT", "TEST-ITEM", "Test Company"
+        )
+
+        self.assertEqual(invoice["supplier"], "SUPPLIER-QR-IBAN")
+        first, fallback = self.frappe.db.sql.call_args_list
+        self.assert_iban_query(first, "iban", iban)
+        self.assert_iban_query(fallback, "esr_participation_number", iban)
+
+    def test_eu_qr_binds_iban_and_still_falls_back_to_supplier_name(self):
+        iban = "DE89370400440532013000"
+        self.frappe.db.sql.return_value = []
+        self.frappe.get_all.return_value = [{"name": "SUPPLIER-EU"}]
+        code = "\n".join(
+            ["BCD", "002", "1", "SCT", "", "Synthetic EU Supplier", iban, "EUR25.00", "", "", "Ref"]
+        )
+
+        invoice = self.module.get_content_from_qr([code], "NO-VAT", "TEST-ITEM", "Test Company")
+
+        self.assertEqual(invoice["supplier"], "SUPPLIER-EU")
+        self.assertEqual(invoice["currency"], "EUR")
+        self.assertEqual(invoice["grand_total"], 25.0)
+        self.frappe.get_all.assert_called_once_with(
+            "Supplier", filters={"supplier_name": "Synthetic EU Supplier"}, fields=["name"]
+        )
+        self.frappe.db.sql.assert_called_once()
+        self.assert_iban_query(self.frappe.db.sql.call_args, "iban", iban)
+
+
 class TestAccountingQueries(unittest.TestCase):
     def test_chart_of_accounts_deletes_only_the_selected_company_accounts(self):
         frappe = fake_frappe()
