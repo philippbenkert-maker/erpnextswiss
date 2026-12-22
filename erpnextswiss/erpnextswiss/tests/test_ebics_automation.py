@@ -6,7 +6,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from unittest import TestCase
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import frappe
 
@@ -1480,10 +1480,10 @@ class TestEbicsAutomation(TestCase):
             )
         self.assertEqual(result["status"], "applied")
         self.assertEqual(run.call_args_list, [
-            unittest.mock.call(
+            call(
                 connection, apply=False,
                 download_names=("DOWNLOAD-1", "DOWNLOAD-2")),
-            unittest.mock.call(
+            call(
                 connection, apply=True,
                 download_names=("DOWNLOAD-1", "DOWNLOAD-2")),
         ])

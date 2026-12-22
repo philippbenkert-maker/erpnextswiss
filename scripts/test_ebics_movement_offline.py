@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 from types import ModuleType
 import unittest
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,7 +67,7 @@ cls.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and n
 assert {node.name for node in cls.body} == names
 env = dict(TestCase=unittest.TestCase, MagicMock=MagicMock, patch=patch, automation=automation,
            frappe=frappe, json=json, Decimal=Decimal, BankFileError=identity.BankFileError,
-           unittest=unittest, ANY=ANY)
+           unittest=unittest, ANY=ANY, call=call)
 exec(compile(ast.Module(body=[cls], type_ignores=[]), str(path), "exec"), env)
 suite = unittest.TestSuite([
     unittest.defaultTestLoader.loadTestsFromModule(identity),
