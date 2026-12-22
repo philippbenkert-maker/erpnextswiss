@@ -6,7 +6,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import frappe
 
@@ -465,6 +465,7 @@ class TestEbicsAutomation(TestCase):
 
         transaction.save.side_effect = save
         with (patch.object(automation.frappe, "get_doc", return_value=transaction),
+              patch.object(automation.frappe, "get_all", return_value=[]),
               patch.object(automation, "_statement_bank_account", return_value="BANK-ACCOUNT-1"),
               patch.object(automation, "_movement_shape_matches", return_value=True)):
             automation._link_payment_to_bank_transaction(
@@ -497,6 +498,30 @@ class TestEbicsAutomation(TestCase):
                     connection, statement, entry, "EBICS-1", "ACC-BTN-1",
                     frappe._dict(name="ACC-PAY-1"), Decimal("119.20"))
         transaction.add_payment_entries.assert_not_called()
+
+    def test_exact_existing_bank_transaction_link_is_idempotent(self):
+        statement, entry = self._unreferenced_purchase_candidate(119.20)
+        statement["account"] = "AKB bank account"
+        connection = frappe._dict(company="KT Wärmesysteme AG")
+        payment = frappe._dict(name="ACC-PAY-1")
+        transaction = MagicMock(
+            docstatus=1, company=connection.company, bank_account="BANK-ACCOUNT-1",
+            status="Reconciled", unallocated_amount=0,
+            payment_entries=[frappe._dict(
+                payment_document="Payment Entry", payment_entry=payment.name,
+                allocated_amount=119.20)],
+        )
+        transaction.get.side_effect = lambda key, default=None: {
+            automation._MOVEMENT_SOURCE_FIELD: "EBICS-1"
+        }.get(key, default)
+        with (patch.object(automation.frappe, "get_doc", return_value=transaction),
+              patch.object(automation, "_statement_bank_account", return_value="BANK-ACCOUNT-1"),
+              patch.object(automation, "_movement_shape_matches", return_value=True)):
+            self.assertFalse(automation._link_payment_to_bank_transaction(
+                connection, statement, entry, "EBICS-1", "ACC-BTN-1", payment,
+                Decimal("119.20")))
+        transaction.add_payment_entries.assert_not_called()
+        transaction.save.assert_not_called()
 
     def test_inferred_match_submits_payment_and_reconciles_native_bank_transaction(self):
         statement, entry = self._unreferenced_purchase_candidate(119.20)
@@ -546,6 +571,7 @@ class TestEbicsAutomation(TestCase):
                            return_value=(Decimal("1"), Decimal("1"))),
               patch.object(automation.frappe, "db", MagicMock()) as db,
               patch.object(automation.frappe, "get_doc", side_effect=get_doc),
+              patch.object(automation.frappe, "get_all", return_value=[]),
               patch.object(automation, "_statement_bank_account", return_value="BANK-ACCOUNT-1"),
               patch.object(automation, "_movement_shape_matches", return_value=True),
               patch("erpnextswiss.erpnextswiss.page.bank_wizard.bank_wizard.get_default_accounts",
@@ -1429,10 +1455,44 @@ class TestEbicsAutomation(TestCase):
             run.assert_called_once_with(connection, apply=False, ledger_account=account.account)
             commit.assert_not_called()
 
+    def test_download_targeted_apply_rechecks_and_applies_the_exact_plan(self):
+        connection = MagicMock(name="connection")
+        connection.name = "AKB"
+        digest = "a" * 64
+        dry = {
+            "plan_sha256": digest, "review": 0,
+            "receipts_checked": 2, "entries_checked": 3,
+            "created": 1, "adopted": 0, "existing": 2,
+            "payments_to_link": 1, "payments_linked": 0,
+        }
+        applied = {**dry, "payments_linked": 1}
+        with (patch.object(automation.frappe, "only_for"),
+              patch.object(automation.frappe, "cache"),
+              patch.object(automation.frappe, "get_doc", return_value=connection),
+              patch.object(automation, "_accounts"),
+              patch.object(automation, "_historical_movement_pass",
+                           side_effect=[dry, applied]) as run,
+              patch.object(automation.frappe.db, "commit") as commit):
+            result = automation.mirror_historical_bank_movements(
+                "AKB", apply=True,
+                download_names=["DOWNLOAD-2", "DOWNLOAD-1"],
+                expected_plan_sha256=digest,
+            )
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(run.call_args_list, [
+            unittest.mock.call(
+                connection, apply=False,
+                download_names=("DOWNLOAD-1", "DOWNLOAD-2")),
+            unittest.mock.call(
+                connection, apply=True,
+                download_names=("DOWNLOAD-1", "DOWNLOAD-2")),
+        ])
+        commit.assert_called_once_with()
+
     def test_only_posted_exact_bank_payment_resolves_suppressed_candidate(self):
         statement, entry = self._candidate()
         statement['account'] = 'BANK'
-        payment = frappe._dict(paid_amount=100, received_amount=100,
+        payment = frappe._dict(name='ACC-PAY-1', paid_amount=100, received_amount=100,
             paid_from_account_currency='CHF', paid_to_account_currency='CHF')
         with patch.object(automation.frappe, 'get_all', return_value=[payment]) as lookup:
             self.assertTrue(automation._already_booked_entry(MagicMock(), statement, entry))
@@ -1553,22 +1613,29 @@ class TestEbicsAutomation(TestCase):
             self.assertFalse(automation._already_booked_entry(
                 MagicMock(company='KT Wärmesysteme AG'), statement, entry))
 
-    def test_processing_skips_proven_existing_payment_even_with_candidate(self):
+    def test_processing_links_proven_existing_payment_without_recreating_it(self):
         entry = {'issues': [], 'candidates': [{'party_match': 'SUPPLIER'}]}
         record = MagicMock(
             ack_state='Confirmed', new_file_hashes_json=json.dumps(['digest']),
-            profile=automation.PROFILE, name='EBICS-1', booked_count=2)
+            profile=automation.PROFILE, booked_count=2)
+        record.name = 'EBICS-1'
         with (patch.object(automation, '_verify_receipt', return_value=b'payload'),
               patch.object(automation, '_preview', return_value={
                   'statements': [{'entries': [entry]}]}),
               patch.object(automation, '_mirror_bank_entry', return_value={
                   'state': 'created', 'identity': 'EBICS-MOV-1',
                   'entry_sha256': 'a' * 64, 'bank_transaction': 'ACC-BTN-1'}),
-              patch.object(automation, '_already_booked_entry', return_value=True) as existing,
+              patch.object(automation, '_bank_transaction_is_reconciled', return_value=False),
+              patch.object(automation, '_existing_booked_payment_name',
+                           return_value='ACC-PAY-1') as existing,
+              patch.object(automation, '_link_existing_payment_to_bank_transaction') as link,
               patch.object(automation, '_book_exact_match') as book):
             result = automation._process_download(MagicMock(), record)
         self.assertEqual(result, {'booked': 0, 'review': 0})
         existing.assert_called_once()
+        link.assert_called_once_with(
+            ANY, ANY, entry,
+            'EBICS-1', 'ACC-BTN-1', 'ACC-PAY-1')
         book.assert_not_called()
         self.assertEqual(record.booked_count, 2)
         update = record.db_set.call_args.args[0]
@@ -1595,7 +1662,9 @@ class TestEbicsAutomation(TestCase):
               patch.object(automation, "_preview", return_value={"statements": [{"entries": [entry]}]}),
               patch.object(automation, "_mirror_bank_entry",
                            side_effect=[movement, {**movement, "state": "existing"}]),
-              patch.object(automation, "_already_booked_entry", side_effect=[False, True]),
+              patch.object(automation, "_bank_transaction_is_reconciled",
+                           side_effect=[False, True]),
+              patch.object(automation, "_existing_booked_payment_name", return_value=None),
               patch.object(automation, "_book_exact_match", calls.book),
               patch.object(automation.frappe.db, "savepoint"),
               patch.object(automation.frappe.db, "set_value", calls.count),
@@ -1648,7 +1717,8 @@ class TestEbicsAutomation(TestCase):
         with (patch.object(automation, "_verify_receipt", return_value=b"payload"),
               patch.object(automation, "_preview", return_value={"statements": [{"entries": [entry]}]}),
               patch.object(automation, "_mirror_bank_entry", return_value=movement),
-              patch.object(automation, "_already_booked_entry", return_value=False),
+              patch.object(automation, "_bank_transaction_is_reconciled", return_value=False),
+              patch.object(automation, "_existing_booked_payment_name", return_value=None),
               patch.object(automation, "_book_exact_match", return_value=True),
               patch.object(automation.frappe.db, "savepoint") as savepoint,
               patch.object(automation.frappe.db, "set_value", side_effect=RuntimeError),
@@ -1666,6 +1736,57 @@ class TestEbicsAutomation(TestCase):
         self.assertEqual(update["mirrored_count"], 1)
         self.assertEqual(update["processing_state"], "Review")
         self.assertTrue(record.db_set.call_args.kwargs["commit"])
+
+    def test_targeted_historical_backfill_plans_and_links_existing_payment(self):
+        connection = frappe._dict(name="AKB")
+        record = MagicMock(
+            profile=automation.PROFILE,
+            payload_sha256="b" * 64, movement_map_json="[]")
+        record.name = "DOWNLOAD-1"
+        statement = {
+            "account": "CHF", "currency": "CHF", "file_sha256": "a" * 64,
+            "statement_index": 0, "entries": [{
+                "index": 0, "issues": [], "detail_count": 1, "amount": "100.00",
+                "credit_debit": "CRDT", "booking_date": "2026-12-01",
+            }],
+        }
+        dry_movement = {
+            "state": "would_create", "identity": "EBICS-MOV-1",
+            "entry_sha256": "c" * 64,
+        }
+        with (patch.object(automation.frappe, "get_all", return_value=[record.name]),
+              patch.object(automation.frappe, "get_doc", return_value=record),
+              patch.object(automation, "_verify_receipt"),
+              patch.object(automation, "_new_hashes_for_record"),
+              patch.object(automation, "_preview", return_value={"statements": [statement]}),
+              patch.object(automation, "_mirror_bank_entry", return_value=dry_movement),
+              patch.object(automation, "_existing_booked_payment_name", return_value="ACC-PAY-1")):
+            dry = automation._historical_movement_pass(
+                connection, apply=False, download_names=(record.name,))
+        self.assertEqual(dry["payments_to_link"], 1)
+        self.assertEqual(dry["payments_linked"], 0)
+        self.assertRegex(dry["plan_sha256"], r"^[0-9a-f]{64}$")
+
+        applied_movement = {
+            **dry_movement, "state": "created", "bank_transaction": "ACC-BTN-1",
+        }
+        with (patch.object(automation.frappe, "get_all", return_value=[record.name]),
+              patch.object(automation.frappe, "get_doc", return_value=record),
+              patch.object(automation, "_verify_receipt"),
+              patch.object(automation, "_new_hashes_for_record"),
+              patch.object(automation, "_preview", return_value={"statements": [statement]}),
+              patch.object(automation, "_mirror_bank_entry", return_value=applied_movement),
+              patch.object(automation, "_existing_booked_payment_name", return_value="ACC-PAY-1"),
+              patch.object(automation, "_bank_transaction_is_reconciled", return_value=False),
+              patch.object(automation, "_link_existing_payment_to_bank_transaction",
+                           return_value=True) as link):
+            applied = automation._historical_movement_pass(
+                connection, apply=True, download_names=(record.name,))
+        self.assertEqual(applied["payments_to_link"], 1)
+        self.assertEqual(applied["payments_linked"], 1)
+        link.assert_called_once_with(
+            connection, statement, statement["entries"][0], record.name,
+            "ACC-BTN-1", "ACC-PAY-1")
 
     @staticmethod
     def _invoice():
