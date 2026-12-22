@@ -349,8 +349,6 @@ def _movement_references(entry):
     priorities.extend((
         ("account_service_reference", references.get("account_service_reference")
          or [entry.get("reference")]),
-        ("entry_reference", references.get("entry_reference")
-         or [entry.get("entry_reference")]),
     ))
     if detail_count == 1:
         priorities.extend((
@@ -362,8 +360,11 @@ def _movement_references(entry):
         if value:
             result.append((kind, value))
 
-    # PmtInfId identifies a payment group, not an individual bank movement.
-    # Never promote it (or an ambiguous structured ID) through the old fallback.
+    # EntryRef is scoped by the bank or statement producer and may be reused for
+    # unrelated entries. It is evidence for payment matching, but never a
+    # persistent movement alias. PmtInfId likewise identifies a payment group,
+    # not an individual bank movement. Never promote either value (or an
+    # ambiguous structured ID) through the old fallback.
     # Compatibility is limited to previews without structured reference fields.
     if not references and not result and detail_count == 1:
         value = _one_reference(entry.get("bank_detail_references"))
@@ -1143,10 +1144,10 @@ def _invoice_reference_matches(invoice, text):
     return any(_reference_mentions(value, text) for value in accepted)
 
 
-def _cross_export_payment_matches(connection, statement, entry, amount, incoming):
-    """Prove that an O/... bank entry is the same cash movement as a submitted ERP payment."""
+def _cross_export_payment_name(connection, statement, entry, amount, incoming):
+    """Return the one submitted ERP payment proven to be this O/... movement."""
     if len(entry.get('candidates') or []) != 1:
-        return False
+        return None
     candidate = entry['candidates'][0]
     posting_date = (entry.get('booking_date') or '')[:10]
     party_type = 'Customer' if incoming else 'Supplier'
@@ -1159,10 +1160,10 @@ def _cross_export_payment_matches(connection, statement, entry, amount, incoming
             or not candidate.get('party_match')
             or not isinstance(candidate.get('transaction_reference'), str)
             or not candidate.get('transaction_reference')):
-        return False
+        return None
     identity = _cross_export_ebanking_id(entry)
     if identity is None:
-        return False
+        return None
 
     bank_field = 'paid_to' if incoming else 'paid_from'
     payment_type = 'Receive' if incoming else 'Pay'
@@ -1173,7 +1174,7 @@ def _cross_export_payment_matches(connection, statement, entry, amount, incoming
                 'paid_to_account_currency', 'party_type', 'party', 'remarks'],
         limit_page_length=21)
     if len(matches) >= 21:
-        return False
+        return None
     proven = []
     for row in matches:
         if (not _cash_shape_matches(row, amount, statement['currency'])
@@ -1209,34 +1210,53 @@ def _cross_export_payment_matches(connection, statement, entry, amount, incoming
                        for invoice in invoices)):
             continue
         proven.append(payment.name)
-    return len(proven) == 1
+    return proven[0] if len(proven) == 1 else None
 
 
-def _already_booked_entry(connection, statement, entry):
-    """Resolve only a posted payment proven to represent this exact bank movement."""
-    amount = _money(entry['amount'])
+def _cross_export_payment_matches(connection, statement, entry, amount, incoming):
+    """Compatibility predicate for callers that only need proof of a match."""
+    return _cross_export_payment_name(connection, statement, entry, amount, incoming) is not None
+
+
+def _existing_booked_payment_name(connection, statement, entry):
+    """Return one posted payment proven to represent this exact bank movement."""
+    amount = _money(entry.get('amount'))
     direction = entry.get('credit_debit')
-    if (entry['issues'] or entry['detail_count'] != 1 or amount is None
+    if (entry.get('issues') or int(entry.get('detail_count') or 0) != 1 or amount is None
             or direction not in ('CRDT', 'DBIT')):
-        return False
+        return None
     refs = list(_verified_bank_references(entry) - {statement.get('iban')})
     if not refs:
-        return False
+        return None
     incoming = direction == 'CRDT'
     matches = frappe.get_all('Payment Entry', filters={
         'company': connection.company, 'docstatus': 1, 'reference_no': ('in', refs),
         'payment_type': 'Receive' if incoming else 'Pay',
         'paid_to' if incoming else 'paid_from': statement['account'],
         'posting_date': (entry['booking_date'] or '')[:10]},
-        fields=['paid_amount', 'received_amount', 'paid_from_account_currency', 'paid_to_account_currency'])
+        fields=['name', 'paid_amount', 'received_amount',
+                'paid_from_account_currency', 'paid_to_account_currency'])
     if len(matches) == 1 and _cash_shape_matches(matches[0], amount, statement['currency']):
-        return True
-    return _cross_export_payment_matches(connection, statement, entry, amount, incoming)
+        return matches[0].get('name')
+    return _cross_export_payment_name(connection, statement, entry, amount, incoming)
+
+
+def _already_booked_entry(connection, statement, entry):
+    """Resolve only a posted payment proven to represent this exact bank movement."""
+    return _existing_booked_payment_name(connection, statement, entry) is not None
+
+
+def _bank_transaction_is_reconciled(bank_transaction_name):
+    row = frappe.db.get_value(
+        "Bank Transaction", bank_transaction_name,
+        ["docstatus", "status", "unallocated_amount"], as_dict=True)
+    return bool(row and row.get("docstatus") == 1 and row.get("status") == "Reconciled"
+                and _zero_money(row.get("unallocated_amount")))
 
 
 def _link_payment_to_bank_transaction(
         connection, statement, entry, download_name, bank_transaction_name, payment, amount):
-    """Atomically link the new payment to the verified native bank movement."""
+    """Atomically and idempotently link one payment to a verified bank movement."""
     transaction = frappe.get_doc("Bank Transaction", bank_transaction_name, for_update=True)
     expected_bank_account = _statement_bank_account(connection, statement, current=True)
     if (transaction.docstatus != 1
@@ -1244,20 +1264,53 @@ def _link_payment_to_bank_transaction(
             or transaction.bank_account != expected_bank_account
             or transaction.get(_MOVEMENT_SOURCE_FIELD) != download_name
             or not _movement_shape_matches(
-                transaction, expected_bank_account, statement, entry, company=connection.company)
-            or transaction.payment_entries):
-        raise BankFileError("Bank Transaction is not an untouched verified EBICS movement")
+                transaction, expected_bank_account, statement, entry, company=connection.company)):
+        raise BankFileError("Bank Transaction is not the verified EBICS movement")
+    linked = [row for row in transaction.payment_entries
+              if row.get("payment_document") == "Payment Entry"
+              and row.get("payment_entry") == payment.name]
+    if transaction.payment_entries:
+        if (len(transaction.payment_entries) == 1 and len(linked) == 1
+                and transaction.status == "Reconciled"
+                and _zero_money(transaction.unallocated_amount)
+                and _money(linked[0].allocated_amount) == amount):
+            return False
+        raise BankFileError("Bank Transaction already has a different reconciliation")
+    other_links = frappe.get_all(
+        "Bank Transaction Payments",
+        filters={"payment_document": "Payment Entry", "payment_entry": payment.name,
+                 "parent": ("!=", transaction.name)},
+        fields=["parent"], limit_page_length=1)
+    if other_links:
+        raise BankFileError("Payment Entry is already linked to another Bank Transaction")
     transaction.add_payment_entries(
         [{"payment_doctype": "Payment Entry", "payment_name": payment.name}],
         is_new_voucher=True,
     )
     transaction.save(ignore_permissions=True)
     linked = [row for row in transaction.payment_entries
-              if row.payment_document == "Payment Entry" and row.payment_entry == payment.name]
+              if row.get("payment_document") == "Payment Entry"
+              and row.get("payment_entry") == payment.name]
     if (transaction.status != "Reconciled"
             or Decimal(str(transaction.unallocated_amount or 0)) != Decimal("0.00")
             or len(linked) != 1 or _money(linked[0].allocated_amount) != amount):
         raise BankFileError("Automatic Bank Transaction reconciliation is incomplete")
+    return True
+
+
+def _link_existing_payment_to_bank_transaction(
+        connection, statement, entry, download_name, bank_transaction_name, payment_name):
+    """Recheck and link a previously submitted exact payment without recreating it."""
+    payment = frappe.get_doc("Payment Entry", payment_name, for_update=True)
+    if (payment.docstatus != 1
+            or _existing_booked_payment_name(connection, statement, entry) != payment.name):
+        raise BankFileError("Existing Payment Entry changed before bank reconciliation")
+    amount = _money(entry.get("amount"))
+    if amount is None:
+        raise BankFileError("Existing payment bank amount is invalid")
+    return _link_payment_to_bank_transaction(
+        connection, statement, entry, download_name,
+        bank_transaction_name, payment, amount)
 
 
 def _book_exact_match(connection, statement, entry, download_name, bank_transaction_name=None):
@@ -1391,13 +1444,21 @@ def _process_confirmed_download(connection, record):
             if movement["state"] == "review":
                 review += 1
                 movement_review = True
-            if not entry['issues'] and _already_booked_entry(connection, statement, entry):
+            bank_transaction = movement.get("bank_transaction")
+            if bank_transaction and _bank_transaction_is_reconciled(bank_transaction):
                 continue
             savepoint = "ebics_entry_booking"
             frappe.db.savepoint(savepoint)
             try:
-                if _book_exact_match(
-                        connection, statement, entry, record.name, movement.get("bank_transaction")):
+                payment_name = (None if entry['issues'] else
+                                _existing_booked_payment_name(connection, statement, entry))
+                if payment_name:
+                    if bank_transaction:
+                        _link_existing_payment_to_bank_transaction(
+                            connection, statement, entry, record.name,
+                            bank_transaction, payment_name)
+                elif _book_exact_match(
+                        connection, statement, entry, record.name, bank_transaction):
                     # A resumed download skips posted payments, so their count must
                     # already be durable even if finalizing the receipt is interrupted.
                     booked_count = int(record.booked_count or 0) + 1
@@ -1563,23 +1624,30 @@ def _scoped_receipt_map(record, movement_map):
     return [row for row in existing if _movement_map_key(row) not in selected] + movement_map
 
 
-def _historical_movement_pass(connection, *, apply, ledger_account=None):
+def _historical_movement_pass(connection, *, apply, ledger_account=None, download_names=None):
     planned = {} if not apply else None
-    scoped = ledger_account is not None
-    plan_hash = sha256() if scoped and not apply else None
+    planned_payment_links = set()
+    account_scoped = ledger_account is not None
+    targeted = account_scoped or download_names is not None
+    plan_hash = sha256() if targeted and not apply else None
     totals = {
         "receipts_checked": 0, "entries_checked": 0, "created": 0,
         "adopted": 0, "existing": 0, "review": 0,
+        "payments_to_link": 0, "payments_linked": 0,
     }
     reasons = {}
     offset = 0
     while offset < MAX_ARCHIVED_DOWNLOADS:
-        names = frappe.get_all("EBICS Download", filters={
+        filters = {
             "connection": connection.name,
             "profile": ("in", sorted(MOVEMENT_PROFILES)),
             "ack_state": "Confirmed",
             "processing_state": ("!=", "Duplicate"),
-        }, pluck="name", order_by="creation asc, name asc",
+        }
+        if download_names is not None:
+            filters["name"] = ("in", sorted(download_names))
+        names = frappe.get_all("EBICS Download", filters=filters,
+            pluck="name", order_by="creation asc, name asc",
             limit_start=offset, limit_page_length=100)
         for name in names:
             record = frappe.get_doc("EBICS Download", name)
@@ -1587,8 +1655,9 @@ def _historical_movement_pass(connection, *, apply, ledger_account=None):
             hashes = _new_hashes_for_record(record, payload)
             preview = _preview(payload, connection, included_hashes=hashes, profile=record.profile)
             movement_map = []
+            payment_links = []
             for statement in preview["statements"]:
-                if scoped and statement.get("account") != ledger_account:
+                if account_scoped and statement.get("account") != ledger_account:
                     continue
                 for entry in statement["entries"]:
                     result = _mirror_bank_entry(connection, statement, entry, record.name,
@@ -1606,15 +1675,37 @@ def _historical_movement_pass(connection, *, apply, ledger_account=None):
                         totals["review"] += 1
                         reason = result.get("reason") or "unknown"
                         reasons[reason] = reasons.get(reason, 0) + 1
-            if scoped and movement_map:
+                    payment_name = (None if state == "review" else
+                                    _existing_booked_payment_name(connection, statement, entry))
+                    link_key = (result.get("identity"), payment_name)
+                    target = result.get("bank_transaction")
+                    if (payment_name and link_key not in planned_payment_links
+                            and not (target and _bank_transaction_is_reconciled(target))):
+                        planned_payment_links.add(link_key)
+                        totals["payments_to_link"] += 1
+                        payment_links.append({
+                            "identity": result.get("identity"),
+                            "payment_entry": payment_name,
+                            "bank_transaction": target,
+                        })
+                        if apply:
+                            if not target:
+                                raise BankFileError("Historical payment link has no native Bank Transaction")
+                            linked = _link_existing_payment_to_bank_transaction(
+                                connection, statement, entry, record.name, target, payment_name)
+                            if not linked:
+                                raise BankFileError("Historical payment link changed during backfill")
+                            totals["payments_linked"] += 1
+            if account_scoped and movement_map:
                 persisted = _scoped_receipt_map(record, movement_map)
-                if plan_hash is not None:
-                    row = [record.name, record.payload_sha256, record.movement_map_json, movement_map]
-                    plan_hash.update(json.dumps(row, ensure_ascii=False, sort_keys=True,
-                                                separators=(",", ":")).encode() + b"\n")
             else:
                 persisted = movement_map
-            if apply and (not scoped or movement_map):
+            if plan_hash is not None:
+                row = [record.name, record.payload_sha256, record.movement_map_json,
+                       movement_map, payment_links]
+                plan_hash.update(json.dumps(row, ensure_ascii=False, sort_keys=True,
+                                            separators=(",", ":")).encode() + b"\n")
+            if apply and (not account_scoped or movement_map):
                 mirrored = {row["bank_transaction"] for row in persisted if row.get("bank_transaction")}
                 record.db_set({
                     "mirrored_count": len(mirrored),
@@ -1623,6 +1714,8 @@ def _historical_movement_pass(connection, *, apply, ledger_account=None):
                 }, commit=False)
             totals["receipts_checked"] += 1
         if len(names) < 100:
+            if download_names is not None and totals["receipts_checked"] != len(download_names):
+                raise BankFileError("A selected EBICS Download is missing or outside the connection")
             totals["review_reasons"] = reasons
             if plan_hash is not None:
                 totals["plan_sha256"] = plan_hash.hexdigest()
@@ -1632,23 +1725,32 @@ def _historical_movement_pass(connection, *, apply, ledger_account=None):
 
 
 def mirror_historical_bank_movements(connection_name, apply=False, *, bank_account=None,
-                                     expected_plan_sha256=None):
-    """Plan first, then mirror verified archives without touching GL or payments.
+                                     download_names=None, expected_plan_sha256=None):
+    """Plan first, then mirror archives without creating GL or Payment Entries.
 
     The default is a bounded read-only dry run. An apply run is refused while
     any entry lacks a safe bank identity, conflicts with a changed bank ID or
-    resembles an unadopted historical native Bank Transaction. Scoped writes
-    also require the plan digest returned by a dry run for the same Bank Account.
+    resembles an unadopted historical native Bank Transaction. Targeted writes
+    also require the exact plan digest returned by the corresponding dry run.
+    A proven existing Payment Entry may only be linked to its native movement.
     """
     if type(apply) is not bool:
         raise ValueError("apply must be a boolean")
     if bank_account is not None and (not isinstance(bank_account, str) or not bank_account):
         raise ValueError("bank_account must be a Bank Account name")
-    if (apply and bank_account is not None and
+    if download_names is not None:
+        if (not isinstance(download_names, (list, tuple)) or not download_names
+                or len(download_names) > 100
+                or any(not isinstance(name, str) or not name for name in download_names)
+                or len(set(download_names)) != len(download_names)):
+            raise ValueError("download_names must contain one to 100 unique EBICS Download names")
+        download_names = tuple(sorted(download_names))
+    targeted = bank_account is not None or download_names is not None
+    if (apply and targeted and
             (not isinstance(expected_plan_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_plan_sha256))):
-        raise ValueError("A scoped apply requires the exact dry-run digest")
-    if expected_plan_sha256 is not None and (not apply or bank_account is None):
-        raise ValueError("The dry-run digest is only used for scoped apply")
+        raise ValueError("A targeted apply requires the exact dry-run digest")
+    if expected_plan_sha256 is not None and (not apply or not targeted):
+        raise ValueError("The dry-run digest is only used for a targeted apply")
     frappe.only_for(("Accounts Manager", "System Manager"))
     lock = frappe.cache().lock("ebics-download:" + connection_name, timeout=900,
                                blocking_timeout=0)
@@ -1667,6 +1769,8 @@ def mirror_historical_bank_movements(connection_name, apply=False, *, bank_accou
                     or _statement_bank_account(connection, {"account": selected.account}) != selected.name):
                 raise BankFileError("Bank Account does not match the EBICS connection")
             scope["ledger_account"] = selected.account
+        if download_names is not None:
+            scope["download_names"] = download_names
         plan = _historical_movement_pass(connection, apply=False, **scope)
         if not apply:
             return {"status": "dry_run", **plan}
@@ -1676,8 +1780,11 @@ def mirror_historical_bank_movements(connection_name, apply=False, *, bank_accou
             return {"status": "plan_changed", **plan}
         try:
             result = _historical_movement_pass(connection, apply=True, **scope)
-            counts = ("receipts_checked", "entries_checked", "created", "adopted", "existing")
-            if result["review"] or (scope and any(plan[key] != result[key] for key in counts)):
+            counts = ("receipts_checked", "entries_checked", "created", "adopted", "existing",
+                      "payments_to_link")
+            if (result["review"]
+                    or result["payments_linked"] != plan["payments_to_link"]
+                    or (scope and any(plan[key] != result[key] for key in counts))):
                 raise BankFileError("The EBICS movement plan changed during backfill")
             frappe.db.commit()
             return {"status": "applied", **result}

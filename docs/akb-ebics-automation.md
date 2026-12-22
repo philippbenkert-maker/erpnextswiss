@@ -67,9 +67,12 @@ Einzahlungs- oder Auszahlungsseite. Er erzeugt weder `GL Entry` noch
 `Reconciled`.
 
 Die fachliche Identität stammt ausschliesslich aus einer eindeutigen
-bankseitigen Referenz. Ein einzelner UETR sowie Account-Service-, Entry- und
-Transaktionsreferenzen werden gemeinsam auf dieselbe native Bewegung gebunden.
-`PmtInfId` bezeichnet eine Zahlungsgruppe und wird dafür nicht verwendet.
+bankseitigen Referenz. Ein einzelner UETR sowie eindeutige Detail-Account-Service-,
+Account-Service- und Transaktionsreferenzen werden gemeinsam auf dieselbe native
+Bewegung gebunden. `EntryRef` ist dagegen nur innerhalb des jeweiligen
+Bank-/Statement-Kontexts belastbar und wird nicht als dauerhafter Alias verwendet;
+die AKB darf denselben Wert für verschiedene Bewegungen wiederverwenden.
+`PmtInfId` bezeichnet eine Zahlungsgruppe und wird ebenfalls nicht verwendet.
 Betrag, Datum oder Gegenpartei allein werden nie als Identität erfunden. Eine
 gleiche Bank-ID mit geändertem Betrag, Datum, Richtung oder Konto bleibt zur
 Prüfung. Dadurch überlappen camt.053 und camt.054 nicht doppelt, sofern sie die
@@ -92,11 +95,18 @@ eine Dublette zu erzeugen. Die Funktion
 reiner Dry-Run. `apply=True` wird vollständig verweigert, solange der Plan auch
 nur einen ungeklärten Eintrag enthält. Der anschliessende Apply-Lauf prüft alle
 Identitäten erneut und schreibt atomar; bei Fehler wird der gesamte Backfill
-zurückgerollt. Hauptbuch, Zahlungen und Bankprovider bleiben unverändert. Für die gezielte Übernahme
-übergibt der Betreiber `bank_account` mit dem exakten Firmenbankkonto. Der
-Probelauf liefert `plan_sha256`, den der Schreibschritt für dasselbe Konto als
-`expected_plan_sha256` voraussetzt. Quellpositionen anderer Konten bleiben
-im bestehenden Empfangsnachweis erhalten.
+zurückgerollt. Hauptbuch, `Payment Entry` und Bankprovider bleiben unverändert.
+Ein bereits eingereichter, erneut exakt nachgewiesener Zahlungsbeleg darf dabei
+idempotent mit der nativen `Bank Transaction` verknüpft werden; es entsteht
+weder ein zweiter Zahlungsbeleg noch ein `GL Entry`.
+
+Für die gezielte Übernahme übergibt der Betreiber `bank_account` mit dem exakten
+Firmenbankkonto oder `download_names` mit höchstens 100 expliziten
+`EBICS Download`-Namen. Der Probelauf liefert `plan_sha256`, den der gezielte
+Schreibschritt als `expected_plan_sha256` voraussetzt. Ein fehlender, zusätzlicher
+oder zwischenzeitlich veränderter Download bricht den Lauf ab. Quellpositionen
+anderer Konten beziehungsweise Downloads bleiben im bestehenden Empfangsnachweis
+erhalten.
 
 Der Schreibpfad sperrt das Firmenbankkonto unabhängig von der EBICS-Verbindung
 und liest Referenzen und Bewegungen danach mit aktuellen Zeilensperren erneut.
@@ -149,7 +159,10 @@ den aktuellen Rechnungsstand geprüft (zusammen mit `Pending` maximal 100
 Archive pro Lauf). Bereits gebuchte Zahlungen bleiben über ihre Referenz
 gesperrt. Bereits eingereichte Zahlungen werden nur dann als erledigt gewertet, wenn
 Bankkonto, Betrag, Datum und Währung exakt übereinstimmen; ein vorhandener
-Entwurf genügt nicht. Falls ein früherer Kontoauszug und der aktuelle
+Entwurf genügt nicht. Der exakt nachgewiesene eingereichte Beleg wird mit einer
+noch unzugeordneten, verifizierten nativen Bankbewegung verknüpft. Eine bereits
+vollständig reconciliierte native Bewegung wird ohne erneute Buchung als erledigt
+erkannt. Falls ein früherer Kontoauszug und der aktuelle
 EBICS-Abruf unterschiedliche Referenzen liefern, wird zusätzlich die aus dem
 validierten `O/...`-Feld gewonnene E-Banking-Nummer mit der ausdrücklich als
 `E-Banking` bezeichneten Nummer in den Zahlungsbemerkungen abgeglichen. Dafür

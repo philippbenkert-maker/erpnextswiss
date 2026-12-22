@@ -314,6 +314,24 @@ class TestMovementIdentity(unittest.TestCase):
         refs = self.api._movement_references(entry)
         self.assertEqual(refs, [("account_service_reference", "BANK-A")])
 
+    def test_reused_entry_reference_never_conflates_distinct_movements(self):
+        first = deepcopy(self.entry)
+        first["entry_reference"] = "REUSED-ENTRY"
+        first["bank_reference_ids"]["entry_reference"] = ["REUSED-ENTRY"]
+        self.apply(first)
+        second = deepcopy(first)
+        second.update(reference="BANK-B", booking_date="2026-11-18", value_date="2026-11-18")
+        second["bank_reference_ids"]["account_service_reference"] = ["BANK-B"]
+        self.assertEqual(self.apply(second)["state"], "created")
+        self.assertEqual(len(self.store.tables["Bank Transaction"]), 2)
+        self.assertEqual(len(self.store.tables["EBICS Movement Alias"]), 2)
+
+    def test_entry_reference_alone_is_not_a_unique_movement_identity(self):
+        entry = deepcopy(self.entry)
+        entry.update(reference=None, entry_reference="REUSED-ENTRY")
+        entry["bank_reference_ids"] = {"entry_reference": ["REUSED-ENTRY"]}
+        self.assertEqual(self.plan(entry)["reason"], "missing_unique_bank_reference")
+
     def test_ambiguous_or_missing_bank_reference_is_review(self):
         entry = deepcopy(self.entry)
         entry["reference"] = None
