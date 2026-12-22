@@ -1,14 +1,56 @@
+import ast
 import csv
 from pathlib import Path
-from types import SimpleNamespace as NS
+from types import ModuleType, SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 import unittest
 
-from erpnextswiss.erpnextswiss import payment_proposal_status as projection
-from erpnextswiss.erpnextswiss.doctype.payment_proposal import payment_proposal
-
-
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_projection():
+    """Load the pure projection helpers without requiring a Frappe install."""
+    path = ROOT / "erpnextswiss/erpnextswiss/payment_proposal_status.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    tree.body = [
+        node for node in tree.body
+        if not isinstance(node, (ast.Import, ast.ImportFrom))
+    ]
+    module = ModuleType("payment_proposal_status_test_subject")
+    module.__dict__.update(
+        frappe=MagicMock(),
+        _=lambda value: value,
+        create_custom_fields=MagicMock(),
+    )
+    exec(compile(tree, str(path), "exec"), module.__dict__)
+    return module
+
+
+def load_payment_proposal_cancel_guard():
+    """Load the real cancellation hook while excluding unrelated Frappe imports."""
+    path = ROOT / "erpnextswiss/erpnextswiss/doctype/payment_proposal/payment_proposal.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    source_class = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "PaymentProposal"
+    )
+    cancel_hook = next(
+        node for node in source_class.body
+        if isinstance(node, ast.FunctionDef) and node.name == "before_cancel"
+    )
+    subject_class = ast.ClassDef(
+        name="PaymentProposal", bases=[], keywords=[],
+        body=[cancel_hook], decorator_list=[],
+    )
+    subject = ast.fix_missing_locations(ast.Module(body=[subject_class], type_ignores=[]))
+    frappe = MagicMock()
+    namespace = {"frappe": frappe, "_": lambda value: value}
+    exec(compile(subject, str(path), "exec"), namespace)
+    return NS(PaymentProposal=namespace["PaymentProposal"], frappe=frappe)
+
+
+projection = load_projection()
+payment_proposal = load_payment_proposal_cancel_guard()
 
 
 def proposal(name, docstatus=0, transfer_status="", modified="2026-12-11 10:00:00"):
