@@ -1205,3 +1205,50 @@ Awaiting bank outcome,Bankbestätigung ausstehend,DocType: Purchase Invoice
 Transmission uncertain,Übermittlungsstatus unklar – Bank prüfen,DocType: Purchase Invoice
 Multiple active proposals,Mehrere aktive Zahlungsvorschläge – prüfen,DocType: Purchase Invoice
 Payment proposal status needs refresh,Status des Zahlungsvorschlags muss aktualisiert werden,DocType: Purchase Invoice
+SVA Aargau XLSX,SVA Aargau (XLSX)
+Select a company for the annual declaration.,Wählen Sie das Unternehmen für die Jahreslohnmeldung.
+SVA Aargau annual wage declaration,Jahreslohnmeldung SVA Aargau
+SVA Aargau annual wage declaration {0},Jahreslohnmeldung {0} – SVA Aargau
+Realisation year (payment or credit),Realisierungsjahr (Auszahlung oder Gutschrift)
+SVA Aargau account number (AbrNr),Abrechnungsnummer der SVA Aargau (AbrNr)
+Default work canton,Arbeitskanton als Vorgabe
+Default language,Sprache als Vorgabe
+Prepare declaration,Lohnmeldung vorbereiten
+From,Von
+To,Bis
+AHV wage,AHV-Lohn
+ALV wage,ALV-Lohn
+FAK paid,FAK-Zulage
+Out of scope,Nicht zu melden
+Work canton,Arbeitskanton
+"Language (D, F, I, E)","Sprache (D, F, I, E)"
+End date is the date of departure,Bis-Datum ist der Dienstaustritt
+Documented waiver of the pensioner allowance,Dokumentierter Verzicht auf den Rentnerfreibetrag
+Declaration rows,Lohnmeldungszeilen
+I reconciled the full annual declaration and confirm that none of these rows has a FAK contribution exemption.,"Ich habe die vollständige Jahreslohnmeldung abgeglichen und bestätige, dass für die gemeldeten Zeilen keine FAK-Beitragsbefreiung vorliegt."
+Download XLSX,XLSX herunterladen
+Select the unmodified SVA Aargau AKISLohn original (Lohnmeldedatei.xlsx).,Wählen Sie die unveränderte AKISLohn-Originalvorlage der SVA Aargau (Lohnmeldedatei.xlsx).
+"Suggested rows come from submitted salary slips by posting date. Reconcile the employees, periods, actual work canton and payment year with payroll. Add other payment periods if applicable and mark employees who need no declaration as out of scope.","Der Vorschlag basiert auf gebuchten Lohnabrechnungen und ihrem Buchungsdatum. Gleichen Sie die Mitarbeitenden, Perioden, Arbeitskantone und das Auszahlungsjahr mit der Lohnbuchhaltung ab. Ergänzen Sie weitere meldepflichtige Perioden und markieren Sie Personen ohne Meldepflicht."
+"Enter the verified AHV and ALV assessment bases and the family allowances paid in CHF. Use 0 explicitly where applicable. Open a row to edit its work canton, language, departure or waiver.","Erfassen Sie die geprüften AHV- und ALV-Bemessungsgrundlagen und die ausbezahlten Familienzulagen in CHF. Tragen Sie gegebenenfalls 0 ein. Öffnen Sie die Zeile, um Arbeitskanton, Sprache, Austritt oder Verzicht zu bearbeiten."
+Original AKISLohn workbook from SVA Aargau,AKISLohn-Originalvorlage der SVA Aargau
+The SVA workbook could not be downloaded.,Die SVA-Lohnmeldedatei konnte nicht heruntergeladen werden.
+Payroll and employee read permissions are required.,Sie benötigen Leserechte für Lohnabrechnungen und Mitarbeitende.
+Enter a realisation year from 2023 through the current year.,Wählen Sie ein Realisierungsjahr zwischen 2023 und dem laufenden Jahr.
+Full access to the company's submitted salary slips for this year is required.,Sie benötigen Zugriff auf alle gebuchten Lohnabrechnungen des Unternehmens für dieses Jahr.
+All listed employees must be readable and belong to the selected company.,Alle aufgeführten Mitarbeitenden müssen zum gewählten Unternehmen gehören und für Sie lesbar sein.
+Invalid annual declaration rows.,Die Zeilen der Jahreslohnmeldung sind ungültig.
+Provide at least one annual declaration row.,Erfassen Sie mindestens eine Zeile für die Jahreslohnmeldung.
+Select an employee in row {0}.,Wählen Sie in Zeile {0} eine Person aus.
+"Include every employee suggested from submitted salary slips, or explicitly mark them as out of scope.",Erfassen Sie alle vorgeschlagenen Mitarbeitenden oder markieren Sie sie ausdrücklich als «Nicht zu melden».
+Use one row without wage amounts for the out-of-scope employee in row {0}.,Verwenden Sie für die in Zeile {0} als «Nicht zu melden» markierte Person genau eine Zeile und lassen Sie die Betragsfelder leer.
+"Enter a valid employment period in row {0}. Both dates must be in one year, from 2023 through the realisation year.","Geben Sie in Zeile {0} eine gültige Beschäftigungsperiode ein. Beide Daten müssen im selben Kalenderjahr liegen, frühestens 2023 und spätestens im Realisierungsjahr."
+"Enter non-negative CHF amounts with up to two decimals for AHV, ALV and family allowances in row {0}. Enter 0 where applicable.",Geben Sie in Zeile {0} die AHV- und ALV-Bemessungsgrundlagen sowie die ausbezahlten Familienzulagen in CHF ein. Verwenden Sie Beträge ab 0 mit höchstens zwei Nachkommastellen.
+Correct the AHV number in the employee record for row {0}.,Korrigieren Sie die AHV-Nummer im Mitarbeiterstamm zur Zeile {0}.
+"Check the employee's surname, given names, date of birth and gender (Female/Male) in row {0}.","Prüfen Sie im Mitarbeiterstamm zur Zeile {0} den Nachnamen, die Vornamen, das Geburtsdatum und das Geschlecht (F/M)."
+Select the work canton and the insured person's language in row {0}.,Wählen Sie in Zeile {0} den Arbeitskanton und die Sprache der versicherten Person.
+The AHV number in row {0} also belongs to another employee record.,Die AHV-Nummer in Zeile {0} ist auch einem anderen Mitarbeiterstamm zugeordnet.
+Employment periods in rows {0} and {1} overlap for the same employee and work canton.,Die Beschäftigungsperioden in Zeile {0} und {1} überschneiden sich bei derselben Person und demselben Arbeitskanton.
+The declaration has no reportable rows.,Die Lohnmeldung enthält keine zu meldenden Zeilen.
+Confirm the reconciliation of the full annual declaration and the absence of FAK contribution exemptions.,Bestätigen Sie den Abgleich der vollständigen Jahreslohnmeldung und dass keine FAK-Beitragsbefreiung vorliegt.
+The company name contains characters that cannot be exported to AKISLohn.,"Der Firmenname enthält Zeichen, die sich nicht in AKISLohn übertragen lassen."
+Enter the account number (AbrNr) from the SVA Aargau annual declaration.,Geben Sie die Abrechnungsnummer (AbrNr) aus der Jahreslohnmeldung der SVA Aargau ein.
