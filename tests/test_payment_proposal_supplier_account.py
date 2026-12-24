@@ -136,7 +136,7 @@ class SupplierPaymentAccountTests(unittest.TestCase):
             (None, None),
         )
 
-    def test_submission_keeps_each_payment_route_bic_amount_and_reference_together(self):
+    def test_submission_keeps_each_payment_route_and_execution_details_together(self):
         fallback_iban = "CH9300762011623852957"
         invoice_iban = "CH5604835012345678009"
         supplier = NS(
@@ -148,24 +148,28 @@ class SupplierPaymentAccountTests(unittest.TestCase):
         self.frappe.get_value = Mock(return_value="CHF")
         address = NS(address_line1="Example Street", pincode="0000", city="Example City", country="Switzerland")
         docs = {("Supplier", "SUP-1"): supplier, ("Address", "SUP-ADDRESS"): address}
+        today = date.today()
         rows = []
-        for name, iban, currency, amount in (
-            ("INV-1", "", "CHF", 100),
-            ("INV-2", invoice_iban, "CHF", 200),
-            ("INV-3", "", "EUR", 300),
-            ("INV-4", "", "CHF", 400),
+        for name, iban, currency, amount, due_in_days, discount_in_days in (
+            ("INV-1", "", "CHF", 100, 15, None),
+            ("INV-2", invoice_iban, "CHF", 200, 2, -1),
+            ("INV-3", "", "EUR", 300, 3, None),
+            ("INV-4", "", "CHF", 400, 20, 5),
         ):
             docs[("Purchase Invoice", name)] = NS(
                 iban=iban, company="Example AG", supplier_address="SUP-ADDRESS", save=Mock()
             )
+            discount_date = today + timedelta(days=discount_in_days) if discount_in_days is not None else None
             rows.append(NS(
                 supplier="SUP-1", purchase_invoice=name, currency=currency, amount=amount,
-                external_reference=name, payment_type="IBAN", due_date="2030-01-15",
-                skonto_date=None, esr_reference="", esr_participation_number="",
+                external_reference=name, payment_type="IBAN",
+                due_date=(today + timedelta(days=due_in_days)).isoformat(),
+                skonto_date=discount_date.isoformat() if discount_date else None,
+                skonto_amount=amount - 10, esr_reference="", esr_participation_number="",
             ))
         self.frappe.get_doc = Mock(side_effect=lambda doctype, name: docs[(doctype, name)])
         proposal = NS(
-            purchase_invoices=rows, expenses=[], salaries=[], date="2030-01-01",
+            purchase_invoices=rows, expenses=[], salaries=[], date=today.isoformat(),
             individual_payments=0, use_intermediate=0, pay_from_account="Payer",
             add_payment=Mock(), save=Mock(),
         )
@@ -173,15 +177,18 @@ class SupplierPaymentAccountTests(unittest.TestCase):
         self.on_submit(proposal)
 
         payments = {
-            row.kwargs["reference"]: tuple(row.kwargs[key] for key in ("iban", "bic", "currency", "amount"))
+            row.kwargs["reference"]: (
+                row.kwargs["iban"], row.kwargs["bic"], row.kwargs["currency"], row.kwargs["amount"],
+                row.kwargs["execution_date"].date(),
+            )
             for row in proposal.add_payment.call_args_list
         }
         self.assertEqual(payments, {
-            "INV-2": (invoice_iban, "BASECHZZXXX", "CHF", 200),
-            "INV-3": (fallback_iban, "TESTCHZZXXX", "EUR", 300),
-            "INV-1 INV-4": (fallback_iban, "TESTCHZZXXX", "CHF", 500),
+            "INV-2": (invoice_iban, "BASECHZZXXX", "CHF", 200, today + timedelta(days=2)),
+            "INV-3": (fallback_iban, "TESTCHZZXXX", "EUR", 300, today + timedelta(days=3)),
+            "INV-1 INV-4": (fallback_iban, "TESTCHZZXXX", "CHF", 490, today + timedelta(days=5)),
         })
-        self.assertEqual(proposal.total, 1000)
+        self.assertEqual(proposal.total, 990)
         self.assertTrue(all(call.args == ("Bank", "Supplier Bank", "swift_number")
                             for call in self.frappe.db.get_value.call_args_list))
 

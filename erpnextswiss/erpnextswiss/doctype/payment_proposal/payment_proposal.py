@@ -136,6 +136,7 @@ class PaymentProposal(Document):
             aggregate_address = None
             # try executing in 90 days (will be reduced by actual due dates)
             exec_date = datetime.combine(getdate(self.date), datetime.min.time()) + timedelta(days=90)
+            aggregate_execution_date = exec_date
             for purchase_invoice in self.purchase_invoices:
                 if purchase_invoice.supplier == supplier:
                     currency = purchase_invoice.currency
@@ -151,14 +152,13 @@ class PaymentProposal(Document):
                     due_date = datetime.combine(
                         getdate(purchase_invoice.due_date), datetime.min.time()
                     )
-                    if (purchase_invoice.skonto_date) and (skonto_date.date() >= datetime.now().date()):  
-                        this_amount = purchase_invoice.skonto_amount    
-                        if exec_date.date() > skonto_date.date():
-                            exec_date = skonto_date
+                    if skonto_date and skonto_date.date() >= datetime.now().date():
+                        this_amount = purchase_invoice.skonto_amount
+                        invoice_execution_date = skonto_date
                     else:
                         this_amount = purchase_invoice.amount
-                        if exec_date.date() > due_date.date():
-                            exec_date = due_date
+                        invoice_execution_date = due_date
+                    exec_date = min(exec_date, invoice_execution_date)
                     supplier_iban, supplier_bank_account = _resolve_supplier_payment_account(supl, pinv.company)
                     payment_type, payment_iban, esr_participation = resolve_invoice_payment_details(
                         _doc_get(pinv, "iban"),
@@ -197,7 +197,7 @@ class PaymentProposal(Document):
                             amount=this_amount, 
                             currency=currency, 
                             reference=purchase_invoice.external_reference, 
-                            execution_date=skonto_date or due_date, 
+                            execution_date=invoice_execution_date,
                             esr_reference=purchase_invoice.esr_reference, 
                             esr_participation_number=esr_participation or purchase_invoice.esr_participation_number,
                             bic=payment_bic,
@@ -209,6 +209,7 @@ class PaymentProposal(Document):
                         references.append(purchase_invoice.external_reference)
                         aggregate_route = route
                         aggregate_address = address
+                        aggregate_execution_date = min(aggregate_execution_date, invoice_execution_date)
                     # mark sales invoices as proposed
                     invoice = frappe.get_doc("Purchase Invoice", purchase_invoice.purchase_invoice)
                     invoice.is_proposed = 1
@@ -239,7 +240,7 @@ class PaymentProposal(Document):
                     amount=amount, 
                     currency=currency, 
                     reference=" ".join(references), 
-                    execution_date=exec_date, 
+                    execution_date=max(aggregate_execution_date, datetime.now()),
                     bic=payment_bic,
                     receiver_id=supl.name
                 )
