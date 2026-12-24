@@ -8,7 +8,11 @@ import unittest
 from unittest.mock import MagicMock, patch
 from datetime import date, datetime, timezone
 
-from erpnextswiss.erpnextswiss.doctype.payment_proposal.payment_proposal import PaymentProposal, _normalize_payment_date
+from erpnextswiss.erpnextswiss.doctype.payment_proposal.payment_proposal import (
+	PaymentProposal,
+	_normalize_payment_date,
+	_resolve_supplier_payment_account,
+)
 
 from erpnextswiss.erpnextswiss.iso20022 import (
 	create_message_id,
@@ -64,6 +68,59 @@ class TestPaymentProposal(unittest.TestCase):
 			_normalize_payment_date(date(2026, 9, 25), today),
 			datetime(2026, 9, 26),
 		)
+
+	def test_supplier_iban_precedes_normalized_bank_accounts(self):
+		supplier = frappe._dict(name="SUP-1", iban="CH93 0076 2011 6238 5295 7")
+		with patch.object(frappe, "get_all") as get_all:
+			self.assertEqual(
+				_resolve_supplier_payment_account(supplier, "Example AG"),
+				("CH9300762011623852957", None),
+			)
+		get_all.assert_not_called()
+
+	def test_company_bank_account_does_not_override_supplier_bank_account(self):
+		supplier = frappe._dict(name="SUP-1", iban="", default_bank_account="Company CHF")
+		account = frappe._dict(
+			name="SUP-1 CHF", iban="CH93 0076 2011 6238 5295 7",
+			party_type="Supplier", party="SUP-1", company="Example AG",
+			disabled=0, is_company_account=0, is_default=1,
+		)
+		with patch.object(frappe, "get_all", return_value=[account]), patch.object(frappe.db, "get_value") as get_value:
+			self.assertEqual(
+				_resolve_supplier_payment_account(supplier, "Example AG"),
+				("CH9300762011623852957", account),
+			)
+		get_value.assert_not_called()
+
+	def test_single_active_default_supplier_bank_account_is_used(self):
+		supplier = frappe._dict(name="SUP-1", iban="", default_bank_account="")
+		account = frappe._dict(
+			name="SUP-1 CHF", iban="CH93 0076 2011 6238 5295 7",
+			party_type="Supplier", party="SUP-1", company="",
+			disabled=0, is_company_account=0, is_default=1,
+		)
+		with patch.object(frappe, "get_all", return_value=[account]):
+			self.assertEqual(
+				_resolve_supplier_payment_account(supplier, "Example AG"),
+				("CH9300762011623852957", account),
+			)
+
+	def test_ambiguous_supplier_bank_accounts_are_never_guessed(self):
+		supplier = frappe._dict(name="SUP-1", iban="", default_bank_account="")
+		accounts = [
+			frappe._dict(
+				name="SUP-1 A", iban="CH93 0076 2011 6238 5295 7",
+				party_type="Supplier", party="SUP-1", company="",
+				disabled=0, is_company_account=0, is_default=1,
+			),
+			frappe._dict(
+				name="SUP-1 B", iban="CH56 0483 5012 3456 7800 9",
+				party_type="Supplier", party="SUP-1", company="",
+				disabled=0, is_company_account=0, is_default=1,
+			),
+		]
+		with patch.object(frappe, "get_all", return_value=accounts):
+			self.assertEqual(_resolve_supplier_payment_account(supplier, "Example AG"), (None, None))
 
 	def test_message_id_is_unique_and_swift_safe(self):
 		first = create_message_id()
