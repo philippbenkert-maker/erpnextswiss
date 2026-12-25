@@ -16,9 +16,14 @@ import frappe
 from frappe.config import get_site_config
 from frappe.exceptions import QueryDeadlockError
 from frappe.utils import validate_iban
+from lxml import etree
 
+from erpnextswiss.erpnextswiss.common_functions import get_scor_reference
+from erpnextswiss.erpnextswiss.iso20022 import is_valid_qr_reference
 from erpnextswiss.scripts.bank_camt_preview import preview_camt_archive
-from erpnextswiss.scripts.bank_file_admission import BankFileError, MAX_FILE_BYTES, MAX_TOTAL_BYTES, read_bank_archive
+from erpnextswiss.scripts.bank_file_admission import (
+    BankFileError, MAX_FILE_BYTES, MAX_TOTAL_BYTES, _parser, read_bank_archive,
+)
 
 
 PROFILE = "camt.053.001.08"
@@ -27,6 +32,7 @@ MOVEMENT_PROFILES = set(STATEMENT_PROFILES.values()) | {"camt.054.001.08"}
 MAX_DOWNLOADS_PER_RUN = 14
 MAX_ARCHIVED_DOWNLOADS = 10000
 MAX_UNREFERENCED_OPEN_INVOICES = 20
+MAX_CREDIT_BATCH_DETAILS = 50
 _TRANSACTION_ID = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
 _RECEIPT_NAME = re.compile(r"statement-[0-9]{3}\.xml\Z")
 _MOVEMENT_ID_FIELD = "custom_ebics_movement_id"
@@ -1254,9 +1260,7 @@ def _bank_transaction_is_reconciled(bank_transaction_name):
                 and _zero_money(row.get("unallocated_amount")))
 
 
-def _link_payment_to_bank_transaction(
-        connection, statement, entry, download_name, bank_transaction_name, payment, amount):
-    """Atomically and idempotently link one payment to a verified bank movement."""
+def _verified_bank_transaction(connection, statement, entry, download_name, bank_transaction_name):
     transaction = frappe.get_doc("Bank Transaction", bank_transaction_name, for_update=True)
     expected_bank_account = _statement_bank_account(connection, statement, current=True)
     if (transaction.docstatus != 1
@@ -1266,6 +1270,14 @@ def _link_payment_to_bank_transaction(
             or not _movement_shape_matches(
                 transaction, expected_bank_account, statement, entry, company=connection.company)):
         raise BankFileError("Bank Transaction is not the verified EBICS movement")
+    return transaction
+
+
+def _link_payment_to_bank_transaction(
+        connection, statement, entry, download_name, bank_transaction_name, payment, amount):
+    """Atomically and idempotently link one payment to a verified bank movement."""
+    transaction = _verified_bank_transaction(
+        connection, statement, entry, download_name, bank_transaction_name)
     linked = [row for row in transaction.payment_entries
               if row.get("payment_document") == "Payment Entry"
               and row.get("payment_entry") == payment.name]
@@ -1295,6 +1307,169 @@ def _link_payment_to_bank_transaction(
             or Decimal(str(transaction.unallocated_amount or 0)) != Decimal("0.00")
             or len(linked) != 1 or _money(linked[0].allocated_amount) != amount):
         raise BankFileError("Automatic Bank Transaction reconciliation is incomplete")
+    return True
+
+
+def _credit_batch_details(statement, entry):
+    """Read bank identifiers, amounts and debtors from validated camt details."""
+    count = entry["detail_count"]
+    if (statement["balance_check"] != "matched" or entry["issues"]
+            or entry["credit_debit"] != "CRDT" or not 2 <= count <= MAX_CREDIT_BATCH_DETAILS):
+        return None
+    total = _money(entry["amount"])
+    if not total:
+        return None
+
+    node = etree.fromstring(entry["xml"].encode("utf-8"), _parser())
+    details = []
+    seen_bank_refs = set()
+    for row in node.findall("NtryDtls/TxDtls"):
+        amount_node = row.find("Amt")
+        if amount_node is None:
+            amount_node = row.find("AmtDtls/TxAmt/Amt")
+        direction = row.findtext("CdtDbtInd") or entry["credit_debit"]
+        amount = _money(amount_node.text) if amount_node is not None else None
+        # The originating bank's detail reference is also used on an individual
+        # credit exported in a different camt document.
+        bank_ref = _normal_reference(row.findtext("Refs/AcctSvcrRef"))
+        reference_nodes = row.findall("RmtInf/Strd/CdtrRefInf")
+        if (not amount or amount_node.get("Ccy") != statement["currency"] or direction != "CRDT"
+                or not bank_ref or len(bank_ref) > 140
+                or len(reference_nodes) != 1):
+            return None
+        name = (row.findtext("RltdPties/UltmtDbtr/Pty/Nm") or row.findtext("RltdPties/UltmtDbtr/Nm")
+                or row.findtext("RltdPties/Dbtr/Pty/Nm") or row.findtext("RltdPties/Dbtr/Nm") or "").strip()
+        reference_node = reference_nodes[0]
+        reference = "".join((reference_node.findtext("Ref") or "").split()).upper()
+        kind = reference_node.findtext("Tp/CdOrPrtry/Cd") or reference_node.findtext("Tp/CdOrPrtry/Prtry")
+        if not name or not ((kind == "SCOR" and re.fullmatch(r"RF[0-9]{2}[A-Z0-9]{1,21}", reference)
+                             and get_scor_reference(reference[4:]) == reference)
+                            or (kind == "QRR" and is_valid_qr_reference(reference))):
+            return None
+
+        identities = {bank_ref}
+        identities.update(filter(None, (_normal_reference(row.findtext("Refs/" + identifier))
+                                        for identifier in ("UETR", "TxId"))))
+        comparable_ids = {identity.upper() for identity in identities}
+        if comparable_ids & seen_bank_refs:
+            return None
+        seen_bank_refs.update(comparable_ids)
+        details.append((name, amount, bank_ref, kind, reference, identities))
+    return details if len(details) == count and sum(row[1] for row in details) == total else None
+
+
+def _batch_reference_matches(invoice, kind, reference):
+    stored = (invoice.get("esr_reference"), invoice.get("esr_reference_number"),
+              invoice.get("reference_number_full"))
+    if any("".join(str(value).split()).upper() == reference for value in stored if value):
+        return True
+    name = re.sub(r"[^A-Z0-9]", "", invoice.name.upper())
+    return kind == "SCOR" and 1 <= len(name) <= 21 and get_scor_reference(name) == reference
+
+
+def _book_credit_batch(connection, statement, entry, download_name, bank_transaction_name):
+    """Book every proven invoice allocation, using the caller's per-entry savepoint."""
+    if not bank_transaction_name:
+        return False
+    details = _credit_batch_details(statement, entry)
+    if not details or statement["currency"] != frappe.db.get_value(
+            "Company", connection.company, "default_currency"):
+        return False
+
+    transaction = _verified_bank_transaction(
+        connection, statement, entry, download_name, bank_transaction_name)
+    amount = _money(entry["amount"])
+    if transaction.payment_entries or _money(transaction.unallocated_amount) != amount:
+        return False
+    booking_date = date.fromisoformat(entry["booking_date"][:10])
+    matches = {}
+    for party_name, value, bank_ref, kind, reference, _ in details:
+        names = frappe.get_all("Sales Invoice", filters={
+            "customer_name": party_name, "outstanding_amount": value, "company": connection.company,
+            "currency": statement["currency"], "posting_date": ("<=", booking_date),
+            "docstatus": 1, "is_return": 0,
+        }, pluck="name", limit_page_length=MAX_UNREFERENCED_OPEN_INVOICES + 1, order_by="name asc")
+        if len(names) > MAX_UNREFERENCED_OPEN_INVOICES:
+            return False
+        invoices = [frappe.get_doc("Sales Invoice", name) for name in names]
+        eligible = [invoice.name for invoice in invoices if _batch_reference_matches(invoice, kind, reference)]
+        if len(eligible) != 1 or eligible[0] in matches:
+            return False
+        matches[eligible[0]] = (party_name, value, bank_ref, kind, reference)
+
+    from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
+
+    locked = []
+    for name in sorted(matches):
+        party_name, value, bank_ref, kind, reference = matches[name]
+        invoice = frappe.get_doc("Sales Invoice", name, for_update=True)
+        if (invoice.docstatus != 1 or invoice.is_return or invoice.company != connection.company
+                or invoice.customer_name != party_name or invoice.posting_date > booking_date
+                or invoice.currency != statement["currency"] or _money(invoice.outstanding_amount) != value
+                or _money(invoice.rounded_total or invoice.grand_total) != value
+                or _exact_payment_term(invoice, value) is None
+                or not _batch_reference_matches(invoice, kind, reference)
+                or frappe.db.exists("Payment Entry Reference", {
+                    "reference_doctype": "Sales Invoice", "reference_name": name, "docstatus": ("<", 2),
+                })):
+            return False
+        locked.append((invoice, value, bank_ref))
+
+    bank_references = _verified_bank_references(entry) - {statement.get("iban")}
+    for *_, identities in details:
+        bank_references.update(identities)
+    if frappe.db.exists("Payment Entry", {
+        "company": connection.company, "reference_no": ("in", sorted(bank_references)), "docstatus": ("<", 2),
+    }):
+        return False
+    # An on-account receipt or journal entry can already debit the bank even
+    # when both invoices are still outstanding. Leave a possible collision for review.
+    credit_amounts = {value for _, value, _ in locked} | {amount}
+    if frappe.db.exists("GL Entry", {
+        "company": connection.company, "account": statement["account"], "posting_date": booking_date,
+        "is_cancelled": 0, "debit_in_account_currency": ("in", sorted(credit_amounts)),
+    }):
+        return False
+
+    payments = {}
+    for invoice, value, bank_ref in locked:
+        payment = get_payment_entry(
+            "Sales Invoice", invoice.name, party_amount=float(value), bank_account=statement["account"],
+            bank_amount=float(value), reference_date=booking_date,
+        )
+        payment.update({
+            "posting_date": booking_date, "reference_date": booking_date,
+            "reference_no": bank_ref, "bank_account": transaction.bank_account,
+            "custom_remarks": 1, "remarks": f"EBICS {download_name}; credit batch {transaction.name}",
+        })
+        payment.insert()
+        if (payment.docstatus != 0 or payment.payment_type != "Receive"
+                or payment.company != connection.company or payment.party != invoice.customer
+                or payment.paid_from != invoice.debit_to or payment.paid_to != statement["account"]
+                or payment.paid_from_account_currency != statement["currency"]
+                or payment.paid_to_account_currency != statement["currency"]
+                or _money(payment.source_exchange_rate) != Decimal("1")
+                or _money(payment.target_exchange_rate) != Decimal("1")
+                or _money(payment.paid_amount) != value or _money(payment.received_amount) != value
+                or not _zero_money(payment.unallocated_amount) or not _zero_money(payment.difference_amount)
+                or payment.deductions or len(payment.references) != 1
+                or payment.references[0].reference_doctype != "Sales Invoice"
+                or payment.references[0].reference_name != invoice.name
+                or _money(payment.references[0].allocated_amount) != value):
+            raise BankFileError("Credit batch payment differs from its confirmed detail")
+        payment.submit()
+        payments[payment.name] = value
+
+    transaction.add_payment_entries(
+        [{"payment_doctype": "Payment Entry", "payment_name": name} for name in payments],
+        is_new_voucher=True,
+    )
+    transaction.save(ignore_permissions=True)
+    allocated = {row.payment_entry: _money(row.allocated_amount) for row in transaction.payment_entries
+                 if row.payment_document == "Payment Entry"}
+    if (transaction.status != "Reconciled" or not _zero_money(transaction.unallocated_amount)
+            or len(transaction.payment_entries) != len(payments) or allocated != payments):
+        raise BankFileError("Automatic credit batch reconciliation is incomplete")
     return True
 
 
@@ -1457,8 +1632,10 @@ def _process_confirmed_download(connection, record):
                         _link_existing_payment_to_bank_transaction(
                             connection, statement, entry, record.name,
                             bank_transaction, payment_name)
-                elif _book_exact_match(
-                        connection, statement, entry, record.name, bank_transaction):
+                elif (_book_credit_batch(
+                        connection, statement, entry, record.name, bank_transaction)
+                        if entry.get("detail_count", 0) > 1 else _book_exact_match(
+                            connection, statement, entry, record.name, bank_transaction)):
                     # A resumed download skips posted payments, so their count must
                     # already be durable even if finalizing the receipt is interrupted.
                     booked_count = int(record.booked_count or 0) + 1

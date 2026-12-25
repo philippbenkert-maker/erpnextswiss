@@ -92,6 +92,166 @@ class TestEbicsAutomation(TestCase):
         self.assertEqual(archive.files[0].content, content)
         self.assertEqual(len(statements), 1)
 
+    def _credit_batch_fixture(self):
+        def detail(bank_ref, amount, invoice_number, party, debtor=None):
+            scor = automation.get_scor_reference(invoice_number.replace("-", ""))
+            return f"""<TxDtls><Refs><AcctSvcrRef>{bank_ref}</AcctSvcrRef></Refs>
+                <Amt Ccy="CHF">{amount}</Amt>
+                <RltdPties><Dbtr><Pty><Nm>{debtor or party}</Nm></Pty></Dbtr>
+                <UltmtDbtr><Pty><Nm>{party}</Nm></Pty></UltmtDbtr></RltdPties>
+                <RmtInf><Strd><CdtrRefInf><Tp><CdOrPrtry><Cd>SCOR</Cd></CdOrPrtry></Tp>
+                <Ref>{scor}</Ref></CdtrRefInf></Strd></RmtInf></TxDtls>"""
+
+        first = detail("BANK-101", "21.05", "SI-1001", "Customer One")
+        second = detail("BANK-102", "32.95", "SI-1002", "Customer Two", debtor="Third Party")
+        entry = {
+            "detail_count": 2, "amount": "54.00", "credit_debit": "CRDT", "issues": [],
+            "booking_date": "2026-11-12", "xml": f"<Ntry><NtryDtls>{first}{second}</NtryDtls></Ntry>",
+        }
+        statement = {"currency": "CHF", "balance_check": "matched", "account": "Bank - T"}
+        return statement, entry
+
+    def test_credit_batch_reads_detail_reference_and_ultimate_debtor(self):
+        statement, entry = self._credit_batch_fixture()
+        details = automation._credit_batch_details(statement, entry)
+        self.assertEqual(
+            [(party, amount, bank_ref) for party, amount, bank_ref, *_ in details],
+            [("Customer One", Decimal("21.05"), "BANK-101"),
+             ("Customer Two", Decimal("32.95"), "BANK-102")],
+        )
+        self.assertTrue(automation._batch_reference_matches(
+            frappe._dict(name="SI-1002"), details[1][3], details[1][4]))
+        self.assertFalse(automation._batch_reference_matches(
+            frappe._dict(name="SI-1001"), details[1][3], details[1][4]))
+
+    def test_credit_batch_rejects_incomplete_ambiguous_or_inexact_bank_details(self):
+        statement, entry = self._credit_batch_fixture()
+        for changes in (
+            {"amount": "54.01"}, {"credit_debit": "DBIT"}, {"detail_count": 3},
+            {"issues": ["return_requires_review"]},
+            {"xml": entry["xml"].replace("BANK-102", "bank-101")},
+            {"xml": entry["xml"].replace("BANK-102", "")},
+            {"xml": entry["xml"].replace('Ccy="CHF">32.95', 'Ccy="EUR">32.95')},
+            {"xml": entry["xml"].replace("32.95", "32.951")},
+            {"xml": entry["xml"].replace("<Cd>SCOR</Cd>", "<Cd>UNSUPPORTED</Cd>")},
+        ):
+            with self.subTest(changes=list(changes)):
+                self.assertIsNone(automation._credit_batch_details(statement, {**entry, **changes}))
+        self.assertIsNone(automation._credit_batch_details(
+            {**statement, "balance_check": "mismatch"}, entry))
+
+    def _credit_batch_invoices(self):
+        def invoice(name, party, value):
+            return frappe._dict(
+                name=name, docstatus=1, is_return=0, company="Test", currency="CHF",
+                customer=party, customer_name=party, posting_date=date(2026, 11, 10),
+                outstanding_amount=value, rounded_total=value, debit_to="Debtors - T",
+            )
+        return {n.name: n for n in (
+            invoice("SI-1001", "Customer One", 21.05),
+            invoice("SI-1002", "Customer Two", 32.95),
+        )}
+
+    def test_credit_batch_books_each_exact_invoice_and_links_once(self):
+        statement, entry = self._credit_batch_fixture()
+        invoices = self._credit_batch_invoices()
+        connection = frappe._dict(company="Test")
+        bank = MagicMock(bank_account="AKB", payment_entries=[], unallocated_amount=54)
+        bank.name = "BT-1"
+        ledger = {}
+
+        def draft_payment(_, invoice, **kwargs):
+            inv = invoices[invoice]
+            value = inv.outstanding_amount
+            pay = MagicMock(
+                docstatus=0, payment_type="Receive", company=inv.company, party=inv.customer,
+                paid_from=inv.debit_to, paid_to=statement["account"], unallocated_amount=0,
+                paid_amount=value, received_amount=value, difference_amount=0, deductions=[],
+                paid_from_account_currency="CHF", paid_to_account_currency="CHF",
+                source_exchange_rate=1, target_exchange_rate=1,
+                references=[frappe._dict(reference_doctype="Sales Invoice", reference_name=invoice,
+                                        allocated_amount=value)],
+            )
+            pay.name = "PE-" + invoice
+            ledger[pay.name] = pay
+            return pay
+
+        def save(**kwargs):
+            bank.status = "Reconciled"
+            bank.unallocated_amount = 0
+            bank.payment_entries = [
+                frappe._dict(payment_document="Payment Entry", payment_entry=name, allocated_amount=pe.paid_amount)
+                for name, pe in ledger.items()
+            ]
+
+        bank.save.side_effect = save
+        with (patch.object(frappe, "db", MagicMock()) as db,
+              patch.object(frappe, "get_all", side_effect=[["SI-1001"], ["SI-1002"]]),
+              patch.object(frappe, "get_doc", side_effect=lambda _dt, name, **kw: invoices[name]),
+              patch.object(automation, "_verified_bank_transaction", return_value=bank),
+              patch("erpnext.accounts.doctype.payment_entry.payment_entry.get_payment_entry", side_effect=draft_payment)):
+            db.get_value.return_value = "CHF"
+            db.exists.return_value = None
+            self.assertTrue(automation._book_credit_batch(connection, statement, entry, "EBICS-1", "BT-1"))
+            self.assertFalse(automation._book_credit_batch(connection, statement, entry, "EBICS-1", "BT-1"))
+        self.assertEqual(len(ledger), 2)
+        for payment in ledger.values():
+            payment.insert.assert_called_once()
+            payment.submit.assert_called_once()
+        bank.add_payment_entries.assert_called_once_with(
+            [{"payment_doctype": "Payment Entry", "payment_name": name} for name in ledger],
+            is_new_voucher=True,
+        )
+
+    def test_credit_batch_leaves_all_unbooked_for_missing_or_ambiguous_invoice_or_existing_payment(self):
+        statement, entry = self._credit_batch_fixture()
+        invoices = self._credit_batch_invoices()
+        invoices["SI1002"] = frappe._dict({**invoices["SI-1002"], "name": "SI1002"})
+        entry["entry_reference"] = "BANK-BATCH-1"
+        for names, existing in (([], None), (["SI-1002", "SI1002"], None),
+                                (["SI-1002"], "Payment Entry"), (["SI-1002"], "GL Entry")):
+            bank = MagicMock(payment_entries=[], unallocated_amount=54)
+            with (self.subTest(names=names, existing=existing),
+                  patch.object(frappe, "db", MagicMock()) as db,
+                  patch.object(frappe, "get_all", side_effect=[["SI-1001"], names]),
+                  patch.object(frappe, "get_doc", side_effect=lambda _dt, name, **kw: invoices[name]),
+                  patch.object(automation, "_verified_bank_transaction", return_value=bank),
+                  patch("erpnext.accounts.doctype.payment_entry.payment_entry.get_payment_entry") as create):
+                db.get_value.return_value = "CHF"
+                db.exists.side_effect = lambda doctype, _filters: "EXISTING" if doctype == existing else None
+                self.assertFalse(automation._book_credit_batch(
+                    frappe._dict(company="Test"), statement, entry, "EBICS-1", "BT-1"))
+                create.assert_not_called()
+                bank.add_payment_entries.assert_not_called()
+                if existing:
+                    references = next(args[1]["reference_no"] for args, _ in db.exists.call_args_list
+                                      if args[0] == "Payment Entry")
+                    self.assertEqual(references, ("in", ["BANK-101", "BANK-102", "BANK-BATCH-1"]))
+
+    def test_credit_batch_rolls_back_booking_savepoint_on_error(self):
+        statement, entry = self._credit_batch_fixture()
+        record = MagicMock(ack_state="Confirmed", profile=automation.PROFILE, booked_count=0)
+        record.name = "EBICS-1"
+        statement["entries"] = [entry]
+        movement = {"state": "created", "identity": "EBICS-MOV-1", "entry_sha256": "a" * 64,
+                    "bank_transaction": "BT-1"}
+        with (patch.object(automation, "_verify_receipt", return_value=b"payload"),
+              patch.object(automation, "_new_hashes_for_record", return_value={"hash"}),
+              patch.object(automation, "_preview", return_value={"statements": [statement]}),
+              patch.object(automation, "_mirror_bank_entry", return_value=movement),
+              patch.object(automation, "_bank_transaction_is_reconciled", return_value=False),
+              patch.object(automation, "_book_exact_match") as single,
+              patch.object(automation, "_book_credit_batch", side_effect=BankFileError) as batch,
+              patch.object(frappe, "db", MagicMock()) as db,
+              patch.object(frappe, "log_error")):
+            self.assertEqual(automation._process_confirmed_download("connection", record), 1)
+        batch.assert_called_once_with("connection", statement, entry, "EBICS-1", "BT-1")
+        single.assert_not_called()
+        db.savepoint.assert_called_once_with("ebics_entry_booking")
+        db.rollback.assert_called_once_with(save_point="ebics_entry_booking")
+        db.commit.assert_not_called()
+        self.assertEqual(record.db_set.call_args.args[0]["processing_state"], "Review")
+
     def test_exact_match_rejects_unbalanced_statement(self):
         statement, entry = self._candidate()
         statement["balance_check"] = "mismatch"
