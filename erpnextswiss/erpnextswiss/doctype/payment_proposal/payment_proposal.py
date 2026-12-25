@@ -79,9 +79,10 @@ class PaymentProposal(Document):
         for purchase_invoice in self.purchase_invoices: 
             pinv = frappe.get_doc("Purchase Invoice", purchase_invoice.purchase_invoice)
             supplier = frappe.get_doc("Supplier", pinv.supplier)
+            supplier_iban, _ = _resolve_supplier_payment_account(supplier, pinv.company)
             payment_type, payment_iban, esr_participation = resolve_invoice_payment_details(
                 _doc_get(pinv, "iban"),
-                supplier.iban,
+                supplier_iban,
                 purchase_invoice.esr_participation_number or supplier.esr_participation_number,
                 purchase_invoice.payment_type or supplier.default_payment_method,
             )
@@ -131,18 +132,17 @@ class PaymentProposal(Document):
         for supplier in suppliers:
             amount = 0
             references = []
-            currency = ""
-            address = ""
-            aggregated_payment_type = None
+            aggregate_route = None
+            aggregate_address = None
             # try executing in 90 days (will be reduced by actual due dates)
             exec_date = datetime.combine(getdate(self.date), datetime.min.time()) + timedelta(days=90)
+            aggregate_execution_date = exec_date
             for purchase_invoice in self.purchase_invoices:
                 if purchase_invoice.supplier == supplier:
                     currency = purchase_invoice.currency
                     pinv = frappe.get_doc("Purchase Invoice", purchase_invoice.purchase_invoice)
                     supl = frappe.get_doc("Supplier", supplier)
                     address = pinv.supplier_address
-                    references.append(purchase_invoice.external_reference)
                     # find if skonto applies
                     skonto_date = None
                     if purchase_invoice.skonto_date:
@@ -152,30 +152,35 @@ class PaymentProposal(Document):
                     due_date = datetime.combine(
                         getdate(purchase_invoice.due_date), datetime.min.time()
                     )
-                    if (purchase_invoice.skonto_date) and (skonto_date.date() >= datetime.now().date()):  
-                        this_amount = purchase_invoice.skonto_amount    
-                        if exec_date.date() > skonto_date.date():
-                            exec_date = skonto_date
+                    if skonto_date and skonto_date.date() >= datetime.now().date():
+                        this_amount = purchase_invoice.skonto_amount
+                        invoice_execution_date = skonto_date
                     else:
                         this_amount = purchase_invoice.amount
-                        if exec_date.date() > due_date.date():
-                            exec_date = due_date
+                        invoice_execution_date = due_date
+                    exec_date = min(exec_date, invoice_execution_date)
+                    supplier_iban, supplier_bank_account = _resolve_supplier_payment_account(supl, pinv.company)
                     payment_type, payment_iban, esr_participation = resolve_invoice_payment_details(
                         _doc_get(pinv, "iban"),
-                        supl.iban,
+                        supplier_iban,
                         supl.esr_participation_number,
                         purchase_invoice.payment_type or supl.default_payment_method,
                     )
                     invoice_has_account_override = bool(
                         _doc_get(pinv, "iban") and
                         _normalize_bank_identifier(_doc_get(pinv, "iban")) !=
-                        _normalize_bank_identifier(supl.iban)
+                        _normalize_bank_identifier(supplier_iban)
                     )
+                    payment_bic = supl.bic
+                    if supplier_bank_account and payment_iban == supplier_iban:
+                        bank = _doc_get(supplier_bank_account, "bank")
+                        payment_bic = frappe.db.get_value("Bank", bank, "swift_number") if bank else None
+                    route = (payment_type, payment_iban, currency, payment_bic)
                     force_individual = (
                         payment_type == "ESR"
                         or self.individual_payments == 1
                         or invoice_has_account_override
-                        or (amount > 0 and aggregated_payment_type != payment_type)
+                        or (aggregate_route is not None and route != aggregate_route)
                     )
                     if force_individual:
                         # run as individual payment (not aggregated)
@@ -192,16 +197,19 @@ class PaymentProposal(Document):
                             amount=this_amount, 
                             currency=currency, 
                             reference=purchase_invoice.external_reference, 
-                            execution_date=skonto_date or due_date, 
+                            execution_date=invoice_execution_date,
                             esr_reference=purchase_invoice.esr_reference, 
                             esr_participation_number=esr_participation or purchase_invoice.esr_participation_number,
-                            bic=supl.bic,
+                            bic=payment_bic,
                             receiver_id=supl.name
                         )
                         total += this_amount
                     else:
                         amount += this_amount
-                        aggregated_payment_type = payment_type
+                        references.append(purchase_invoice.external_reference)
+                        aggregate_route = route
+                        aggregate_address = address
+                        aggregate_execution_date = min(aggregate_execution_date, invoice_execution_date)
                     # mark sales invoices as proposed
                     invoice = frappe.get_doc("Purchase Invoice", purchase_invoice.purchase_invoice)
                     invoice.is_proposed = 1
@@ -218,11 +226,12 @@ class PaymentProposal(Document):
             # add new payment record
             if amount > 0:
                 supl = frappe.get_doc("Supplier", supplier)
-                addr = frappe.get_doc("Address", address)
+                payment_type, payment_iban, currency, payment_bic = aggregate_route
+                addr = frappe.get_doc("Address", aggregate_address)
                 self.add_payment(
                     receiver_name=supl.supplier_name, 
-                    iban=supl.iban, 
-                    payment_type=aggregated_payment_type or "IBAN",
+                    iban=payment_iban,
+                    payment_type=payment_type,
                     address_line1=addr.address_line1, 
                     address_line2="{0} {1}".format(addr.pincode, addr.city), 
                     country=addr.country, 
@@ -231,8 +240,8 @@ class PaymentProposal(Document):
                     amount=amount, 
                     currency=currency, 
                     reference=" ".join(references), 
-                    execution_date=exec_date, 
-                    bic=supl.bic, 
+                    execution_date=max(aggregate_execution_date, datetime.now()),
+                    bic=payment_bic,
                     receiver_id=supl.name
                 )
                 total += amount
@@ -671,6 +680,54 @@ def _normalize_bank_identifier(value):
     return re.sub(r"[^0-9A-Za-z]", "", str(value)).upper()
 
 
+def _bank_account_matches_supplier(account, supplier_name, company=None):
+    if cint(_doc_get(account, "disabled")) or cint(_doc_get(account, "is_company_account")):
+        return False
+    if _doc_get(account, "party_type") != "Supplier" or _doc_get(account, "party") != supplier_name:
+        return False
+    account_company = _doc_get(account, "company")
+    return not account_company or account_company == company
+
+
+def _resolve_supplier_payment_account(supplier, company=None):
+    """Return the supplier IBAN and the Bank Account used for fallback.
+
+    Supplier.default_bank_account identifies the payer's company account.
+    Use the legacy supplier IBAN when available. Otherwise choose a unique
+    active supplier default or, when there is no default, a single active
+    supplier account.
+    """
+    legacy_iban = _normalize_bank_identifier(_doc_get(supplier, "iban"))
+    if legacy_iban:
+        return legacy_iban, None
+
+    supplier_name = _doc_get(supplier, "name")
+    if not supplier_name:
+        return None, None
+
+    accounts = frappe.get_all(
+        "Bank Account",
+        filters={
+            "party_type": "Supplier",
+            "party": supplier_name,
+            "disabled": 0,
+            "is_company_account": 0,
+        },
+        fields=["iban", "bank", "party_type", "party", "company", "disabled", "is_company_account", "is_default"],
+    )
+    accounts = [
+        account for account in accounts
+        if _bank_account_matches_supplier(account, supplier_name, company)
+    ]
+    defaults = [account for account in accounts if cint(_doc_get(account, "is_default"))]
+    candidates = defaults or accounts
+    if len(candidates) != 1:
+        return None, None
+    selected = candidates[0]
+    iban = _normalize_bank_identifier(_doc_get(selected, "iban"))
+    return (iban, selected) if iban else (None, None)
+
+
 def _optional_float(value, fieldname):
     if value is None or value == "":
         return None
@@ -789,9 +846,13 @@ def _collect_payment_proposal_rows(date, company, currency=None, include_expense
         if currency and invoice.currency != currency:
             continue
         reference = invoice.external_reference or invoice.name
+        supplier_iban, _ = _resolve_supplier_payment_account({
+            "name": invoice.supplier,
+            "iban": invoice.supplier_iban,
+        }, company)
         payment_type, payment_iban, esr_participation = resolve_invoice_payment_details(
             invoice.invoice_iban,
-            invoice.supplier_iban,
+            supplier_iban,
             invoice.esr_participation_number,
             invoice.payment_type or invoice.supplier_default_payment_method,
         )
